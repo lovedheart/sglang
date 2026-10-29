@@ -1346,8 +1346,13 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     for r in batch.reqs:
         r.decode_batch_idx += 1
 
-    cur_kv_lens_cpu = torch.tensor(allocated_lens, dtype=torch.int32, device="cpu")
-    nxt_kv_lens_cpu = torch.tensor(target_lens, dtype=torch.int32, device="cpu")
+    _pin = is_pin_memory_available(batch.device)
+    cur_kv_lens_cpu = torch.tensor(
+        allocated_lens, dtype=torch.int32, device="cpu", pin_memory=_pin
+    )
+    nxt_kv_lens_cpu = torch.tensor(
+        target_lens, dtype=torch.int32, device="cpu", pin_memory=_pin
+    )
 
     # Mirrorless opt-out: publish the host-side max of the page-aligned
     # kv_allocated_len (>= committed + decode-ahead, so it upper-bounds
