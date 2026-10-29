@@ -212,6 +212,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_mxfp4",
     "flashinfer_cutedsl",
     "flashinfer_batch_invariant",
+    "sm12x_nvfp4_bf16",  # SM120/SM121 NVFP4 W4A16 (BF16 activations) CuTe DSL MoE
     "flashinfer_megamoe",
     "flashinfer_prims_ts",
     "cutlass",

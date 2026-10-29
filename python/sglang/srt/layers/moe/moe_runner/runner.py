@@ -180,6 +180,12 @@ class MoeRunner:
             or runner_backend.is_flashinfer_cutedsl()
         ):
             self.runner_core = None  # Fused path only.
+        elif runner_backend.is_sm12x_nvfp4_bf16():
+            self.runner_core = None  # SM12x NVFP4-BF16 only supports fused path
+            # Import here (not at module top) to register the fused func.
+            from sglang.srt.layers.moe.moe_runner import (  # noqa: F401
+                sm12x_nvfp4_bf16,
+            )
         elif runner_backend.is_flashinfer_cutlass():
             from sglang.srt.layers.moe.moe_runner.flashinfer_cutlass import (
                 FlashInferCutlassRunnerCore,
