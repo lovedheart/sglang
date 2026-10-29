@@ -65,6 +65,7 @@ class BaseTokenToKVPoolAllocator(abc.ABC):
     frees_follow_forward_stream = False
     # Whether a free changes its pages' state on the freeing stream at once.
     frees_act_at_once = False
+    _kvcache = None
 
     @abc.abstractmethod
     def __init__(
