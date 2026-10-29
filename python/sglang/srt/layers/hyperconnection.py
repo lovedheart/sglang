@@ -6,7 +6,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from sglang.kernels.ops.gemm.hc_mix import fused_hc_mix, fused_hc_mix_supported
+from sglang.kernels.ops.gemm.hc_mix import (
+    fused_hc_mix,
+    fused_hc_mix_fold,
+    fused_hc_mix_fold_supported,
+    fused_hc_mix_supported,
+    hc_norm_fold_enabled,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.hc_mix_flydsl import (
     flydsl_hc_fused_available,
@@ -208,6 +214,21 @@ class GatedResidual(nn.Module):
         else:
             self.block_inject_weight = None
 
+        # Norm-weight folding (TileKernels-style): the RMSNorm weight and the
+        # per-branch rsqrt factors are folded into the down/inject projections
+        # and the gate-apply, so the normed residual is never materialized.
+        self._use_mix = use_mix
+        self._use_combine = use_combine
+        self._norm_fold_ok = (
+            use_mix
+            and config.hc_per_branch_norm
+            and hc_norm_fold_enabled()
+            and torch.cuda.is_available()
+        )
+        self._wn = None
+        self._w_down_fold = None
+        self._w_inject_fold = None
+
         def _mix_compute(
             hyper_input_normed: torch.Tensor,
             input_mix_weight_down: torch.Tensor,
@@ -249,8 +270,70 @@ class GatedResidual(nn.Module):
         # Disable torch.compile on NPU; NPU graph capture remains unchanged.
         # TODO: Re-enable after both fresh-cache and cached-restart tests pass
         # on NPU with compatible dependencies.
+
+        def _mix_folded(
+            hyper_input: torch.Tensor,
+            w_down_fold: torch.Tensor,
+            input_mix_weight_up: torch.Tensor,
+            wn: torch.Tensor,
+            hc: int,
+            hs: int,
+            eps: float,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            # Same math as _mix_compute with norm(x) = x * wn * g expanded:
+            # per-branch partial down-projections, g applied after the GEMM.
+            x3 = hyper_input.unflatten(-1, (hc, hs))
+            xf = x3.float()
+            g = torch.rsqrt(xf.square().mean(-1) + eps)
+            partials = torch.matmul(
+                x3.transpose(0, 1),
+                w_down_fold.view(w_down_fold.shape[0], hc, hs).permute(1, 2, 0),
+            )
+            down = torch.einsum("bnl,nb->nl", partials.float(), g) / hc
+            h = F.silu(down).to(hyper_input.dtype)
+            input_mix_weight = F.linear(h, input_mix_weight_up).unflatten(-1, (hc, hs))
+            gate = torch.sigmoid(input_mix_weight)
+            output = (gate * (xf * wn.unflatten(-1, (hc, hs)) * g.unsqueeze(-1))).sum(
+                dim=-2
+            ) / hc
+            return output.to(hyper_input.dtype), g
+
+        def _combine_folded(
+            block_output: torch.Tensor,
+            residual: torch.Tensor,
+            g: torch.Tensor,
+            w_inject_fold: torch.Tensor,
+            hc: int,
+            hs: int,
+        ) -> torch.Tensor:
+            R = residual.unflatten(-1, (hc, hs))
+            partials = torch.matmul(
+                R.transpose(0, 1), w_inject_fold.view(hc, hc, hs).permute(1, 2, 0)
+            )
+            gate_in = torch.einsum("bnc,nb->nc", partials.float(), g)
+            a = 2 * torch.sigmoid(gate_in / hc)
+            return (R + block_output.unsqueeze(-2) * a.unsqueeze(-1)).flatten(-2)
+
         self._mix_compute = torch.compile(_mix_compute, disable=_is_npu)
         self._combine_compute = torch.compile(_combine_compute, disable=_is_npu)
+        self._mix_folded = torch.compile(_mix_folded)
+        self._combine_folded = torch.compile(_combine_folded)
+
+    def _ensure_fold_weights(self) -> None:
+        # First eager call (weights are loaded before any forward), so folding
+        # once here is CUDA-graph safe.
+        if self._wn is not None:
+            return
+        wn = (1.0 + self.hc_norm.weight.float()).contiguous()
+        self._wn = wn
+        if self._use_mix:
+            w_down = self.input_mix_weight_down.weight
+            self._w_down_fold = (w_down.float() * wn).to(w_down.dtype).contiguous()
+        if self._use_combine:
+            w_inject = self.block_inject_weight.weight
+            self._w_inject_fold = (
+                (w_inject.float() * wn).to(w_inject.dtype).contiguous()
+            )
 
     def _flydsl_mix_ok(self) -> bool:
         if self._mix_flydsl_ok is None:
@@ -329,6 +412,40 @@ class GatedResidual(nn.Module):
             and flydsl_hc_mix_supported(hyper_input, True)
         ):
             return self._fused_mix(hyper_input, sumsq=prepared_norm)
+
+        # The CuTe split-K pair wants the normed residual and only exists on
+        # sm_100 at decode sizes; there, keep the unfused norm.
+        fold = (
+            self._norm_fold_ok
+            and hyper_input.is_cuda
+            and hyper_input.dtype in (torch.bfloat16, torch.float16)
+            and not (self._jit_mix_ok and hyper_input.shape[0] <= 24)
+        )
+        if fold:
+            self._ensure_fold_weights()
+            if fused_hc_mix_fold_supported(
+                hyper_input, self._w_down_fold, self.input_mix_weight_up.weight
+            ):
+                mixed_input, norm_g = fused_hc_mix_fold(
+                    hyper_input,
+                    self._w_down_fold,
+                    self.input_mix_weight_up.weight,
+                    self._wn,
+                    self.hc_count,
+                    self.hidden_size,
+                    self.config.rms_norm_eps,
+                )
+            else:
+                mixed_input, norm_g = self._mix_folded(
+                    hyper_input,
+                    self._w_down_fold,
+                    self.input_mix_weight_up.weight,
+                    self._wn,
+                    self.hc_count,
+                    self.hidden_size,
+                    self.config.rms_norm_eps,
+                )
+            return mixed_input.to(self.params_dtype), (hyper_input, None, norm_g)
 
         if prepared_norm is not None:
             assert self.config.hc_per_branch_norm
@@ -447,6 +564,7 @@ class GatedResidual(nn.Module):
             return out, (sumsq if next_norm is not None else None)
         if (
             partials is not None
+            and partials.ndim == 3
             and next_norm is not None
             and next_norm.group_size == self.hidden_size
             and next_norm.weight.dtype == torch.bfloat16
@@ -473,7 +591,18 @@ class GatedResidual(nn.Module):
         block_output: torch.Tensor,
         residuals: tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]],
     ) -> torch.Tensor:
-        hyper_input, hyper_input_normed, partials = residuals
+        hyper_input, hyper_input_normed, state = residuals
+        # Two features share the third residuals slot: the norm-fold path
+        # carries per-branch rsqrt factors shaped [rows, hc], while the
+        # decode gate fusion carries gate partials shaped [rows, hc, rank].
+        # The FlyDSL inject logits only exist on the AMD fused path, where
+        # _norm_fold_ok is false (fold needs CUDA), so they land in partials.
+        norm_g = partials = None
+        if state is not None:
+            if self._norm_fold_ok and state.ndim == 2:
+                norm_g = state
+            else:
+                partials = state
         if self._fused_hc_ok and partials is not None:
             from sglang.kernels.ops.gemm.hc_fused_flydsl import hc_apply_inject
 
@@ -502,6 +631,46 @@ class GatedResidual(nn.Module):
                 hyper_input,
                 hyper_input_normed,
                 self.block_inject_weight.weight,
+                self.hc_count,
+                self.hidden_size,
+            ).to(self.params_dtype)
+
+        if norm_g is not None:
+            self._ensure_fold_weights()
+            if (
+                self._jit_combine_ok
+                and block_output.is_cuda
+                and block_output.dtype in (torch.bfloat16, torch.float16)
+                and hyper_input.dtype == block_output.dtype
+                and self._w_inject_fold.dtype == block_output.dtype
+            ):
+                from sglang.kernels.ops.elementwise.hc_combine import (
+                    hc_combine_fold,
+                    hc_combine_split_fold,
+                )
+
+                if self._split_combine_ok and block_output.shape[0] <= 32:
+                    return hc_combine_split_fold(
+                        block_output,
+                        hyper_input,
+                        norm_g,
+                        self._w_inject_fold,
+                        self.hc_count,
+                        self.hidden_size,
+                    )
+                return hc_combine_fold(
+                    block_output,
+                    hyper_input,
+                    norm_g,
+                    self._w_inject_fold,
+                    self.hc_count,
+                    self.hidden_size,
+                )
+            return self._combine_folded(
+                block_output,
+                hyper_input,
+                norm_g,
+                self._w_inject_fold,
                 self.hc_count,
                 self.hidden_size,
             ).to(self.params_dtype)
