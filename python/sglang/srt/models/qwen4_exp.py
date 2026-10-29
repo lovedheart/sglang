@@ -52,6 +52,7 @@ from sglang.srt.layers.dp_attention import (
     is_allocation_symmetric,
     is_dp_attention_enabled,
 )
+from sglang.srt.layers.fp8_lm_head import quantize_lm_head_to_fp8_block128
 from sglang.srt.layers.hyperconnection import (
     GatedResidual,
     GroupedGemmaRMSNorm,
@@ -125,6 +126,7 @@ from sglang.srt.models.qwen3_5 import (
 )
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.runtime_context import (
+    get_exec,
     get_forward,
     get_memory,
     get_model,
@@ -3219,6 +3221,8 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 f"pooler.head.{name}" for name, _ in self.pooler.head.named_parameters()
             )
 
+        self._maybe_quantize_lm_head_fp8_blockwise()
+
         return loaded_params
 
     def _validate_disk_weight_update_source(
@@ -3283,6 +3287,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             )
         )
         self.pooler.head.load_state_dict(state_dict, strict=True)
+
+    def _maybe_quantize_lm_head_fp8_blockwise(self) -> None:
+        # One-shot swap at load time, never lazy: the decode CUDA graphs must
+        # capture the final head form. The NEXTN draft shares this module via
+        # set_lm_head_from_target, so quantizing here covers both runners.
+        if not get_exec().features.enable_fp8_lm_head:
+            return
+        if not self.pp_group.is_last_rank or self.config.tie_word_embeddings:
+            return
+        if quantize_lm_head_to_fp8_block128(self.lm_head):
+            logger.info("Quantized lm_head to FP8 e4m3 with 128x128 block scales")
 
     def precompile_kernels_after_loading(self) -> None:
         from sglang.srt.layers.quantization.unquant import precompile_splitk_tactics
