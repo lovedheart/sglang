@@ -171,6 +171,15 @@ class ReqKvInfo:
     mamba_cow_src_index: Optional[torch.Tensor] = None
     # Deferred clear: newly allocated mamba slot needs zeroing on forward stream
     mamba_needs_clear: bool = False
+    # Deferred clear: freshly allocated ping-pong track slots need zeroing on the
+    # forward stream (they are recycled from a shared pool and never zeroed, so a
+    # skipped boundary write would donate another request's residue to the radix tree).
+    mamba_ping_pong_needs_clear: bool = False
+    # Slots swapped in after request start (ping-pong donate swap / lazy
+    # boundary alloc). Same never-zeroed-recycle hazard as the flag above, but
+    # slot-specific: keep whatever the buffer already holds and clear only
+    # these slots on the next extend forward.
+    mamba_slot_clear_queue: Optional[List[torch.Tensor]] = None
 
     def window_dead_lo(self, page_size: int) -> int:
         # Lowest position this request may free itself in any window: above the
@@ -290,6 +299,7 @@ class ReqKvInfo:
         self.mamba_prev_track_seqlen = None
         self.mamba_cow_src_index = None
         self.mamba_needs_clear = False
+        self.mamba_ping_pong_needs_clear = False
         self.kv_committed_len = 0
 
 
