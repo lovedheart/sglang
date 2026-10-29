@@ -1213,6 +1213,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
         cow_dst_tensors = []
         clear_tensors = []
         for req in reqs:
+            if req.kv.mamba_ping_pong_needs_clear:
+                buf = req.kv.mamba_ping_pong_track_buffer
+                if buf is not None:
+                    # Drop the -1 placeholders (lazy's second slot); clear
+                    # whatever physical slots were freshly recycled in.
+                    fresh_pp = buf[buf != -1]
+                    if fresh_pp.numel() > 0:
+                        clear_tensors.append(fresh_pp)
+                req.kv.mamba_ping_pong_needs_clear = False
+            if req.kv.mamba_slot_clear_queue:
+                clear_tensors.extend(req.kv.mamba_slot_clear_queue)
+                req.kv.mamba_slot_clear_queue = None
             if req.kv.mamba_cow_src_index is not None:
                 cow_src_tensors.append(req.kv.mamba_cow_src_index)
                 cow_dst_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
