@@ -64,6 +64,7 @@ from sglang.srt.layers.dp_attention import (
     lm_head_vp_spans_replicas,
     note_dp_exchange_in_prefill_graph,
 )
+from sglang.srt.layers.fp8_lm_head import fp8_blockwise_lm_head_apply
 from sglang.srt.layers.logprob_processor import (
     InputLogprobProcessor,
     LogprobStage,
@@ -1763,7 +1764,12 @@ class LogitsProcessor(nn.Module):
             use_mm_out_dtype = _lm_head_uses_mm_out_dtype(hidden_states, lm_head.weight)
             # A shared FP32 buffer must not change the lm_head's output precision.
             # Keep the same rounding as the unbuffered path unless FP32 is enabled.
-            if use_mm_out_dtype and (
+            if lm_head.weight.dtype == torch.float8_e4m3fn:
+                # Load-time block-quantized head (--enable-fp8-lm-head, SM120)
+                logits = fp8_blockwise_lm_head_apply(
+                    lm_head, hidden_states, bias=embedding_bias
+                )
+            elif use_mm_out_dtype and (
                 self.use_fp32_lm_head or self.use_fp32_lm_head_output
             ):
                 from sglang.srt.layers.quantization.unquant import (

@@ -75,7 +75,9 @@ def _qwen4_exp_overrides(server_args: Any, hf_config: Any) -> dict:
 
     profile = parse_qsa_profile(hf_config)
     if cfg.qsa_indexer_dtype == "fp8_e4m3":
-        # fp8 scoring runs on TileLang fp8 GEMMs, validated on Hopper and Blackwell.
+        # fp8 storage is scored by the fp8 GEMM path (DeepGEMM on SM120,
+        # TileLang/DeepGEMM on Hopper and datacenter Blackwell), validated on
+        # SM90/SM100/SM120.
         platform = get_platform()
         if not (
             platform.is_cuda
