@@ -56,6 +56,8 @@ logger = logging.getLogger(__name__)
 # Top-k is row-independent, so large scheduler chunks can be scored in smaller
 # row tiles without changing the selected blocks.
 _QSA_PREFILL_LOGITS_BUDGET_BYTES = 128 * 1024 * 1024
+
+
 def _qsa_prefill_row_chunk_size(rows: int, keys: int, heads: int) -> int:
     if rows <= 0 or keys <= 0:
         return max(rows, 1)
@@ -325,9 +327,10 @@ class QSAIndexer(MultiPlatformOp):
         return self.apply_rope(block_positions, normalized)
 
     def _use_fused_compress(self, pool) -> bool:
-        return (
-            getattr(pool, "qsa_rope_position_buffer", None) is not None
-            and self._use_fused_prep(pool.get_qsa_key_state_buffer(self.layer_id))
+        return getattr(
+            pool, "qsa_rope_position_buffer", None
+        ) is not None and self._use_fused_prep(
+            pool.get_qsa_key_state_buffer(self.layer_id)
         )
 
     def _fused_compress_store(
@@ -402,7 +405,6 @@ class QSAIndexer(MultiPlatformOp):
             compress_ratio=self.compress_ratio,
             ring_size=metadata.token_to_kv_pool.qsa_ring_size,
         )
-
 
     def update_key_state_and_compress(
         self,
@@ -588,7 +590,9 @@ class QSAIndexer(MultiPlatformOp):
         if tensor.numel() == 0:
             return tensor
         positions = positions.long()
-        num_positions = positions.shape[-1] if positions.ndim == 2 else positions.numel()
+        num_positions = (
+            positions.shape[-1] if positions.ndim == 2 else positions.numel()
+        )
         if num_positions != tensor.shape[0]:
             raise ValueError("QSA RoPE positions must match the token dimension")
         self._ensure_rope_cache_for(positions)
@@ -661,11 +665,7 @@ class QSAIndexer(MultiPlatformOp):
             q.shape[1],
         )
         num_keys = compressed_keys.shape[0]
-        if (
-            getattr(self, "use_fp4_indexer", False)
-            and num_keys
-            and q.is_cuda
-        ):
+        if getattr(self, "use_fp4_indexer", False) and num_keys and q.is_cuda:
             # The pool keeps BF16 compressed keys; quantize the whole slab
             # once per forward (shared across row chunks) into the packed
             # (codes, ue8m0-scales) pair so qsa_mqa_prefill routes to the
@@ -677,11 +677,7 @@ class QSAIndexer(MultiPlatformOp):
             compressed_keys = quantize_fp4_indexer_tensor(
                 compressed_keys.reshape(-1, compressed_keys.shape[-1])
             )
-        elif (
-            getattr(self, "use_fp8_indexer", False)
-            and num_keys
-            and q.is_cuda
-        ):
+        elif getattr(self, "use_fp8_indexer", False) and num_keys and q.is_cuda:
             # The pool keeps BF16 compressed keys; cast the whole (once per
             # forward, shared across row chunks) slab so the dtype dispatch in
             # qsa_mqa_prefill routes to the DeepGEMM packed fp8 kernel.
@@ -818,9 +814,7 @@ class QSAIndexer(MultiPlatformOp):
                 logits, compressed_lengths, self.block_topk
             )
             block_indices = (
-                topk_indices
-                if fold_sort
-                else _sort_qsa_topk_indices(topk_indices)
+                topk_indices if fold_sort else _sort_qsa_topk_indices(topk_indices)
             )
         else:
             fold_sort = False
@@ -833,7 +827,10 @@ class QSAIndexer(MultiPlatformOp):
         import hashlib
         import os
 
-        if os.environ.get("SGLANG_PPTRACE") == "1" and not torch.cuda.is_current_stream_capturing():
+        if (
+            os.environ.get("SGLANG_PPTRACE") == "1"
+            and not torch.cuda.is_current_stream_capturing()
+        ):
             with open("/tmp/pptrace.log", "a") as f:
                 f.write(
                     f"T layer={self.layer_id} L={compressed_lengths.tolist()} "
@@ -974,9 +971,7 @@ class QSAIndexer(MultiPlatformOp):
         else:
             logical_positions = getattr(forward_batch, "positions", None)
             if logical_positions is None:
-                logical_positions = (
-                    positions[0] if positions.ndim == 2 else positions
-                )
+                logical_positions = positions[0] if positions.ndim == 2 else positions
             logical_positions = logical_positions.flatten()
         # DP MAX_LEN padding adds token rows without assigning them to a
         # request. token_to_batch_idx is the source of truth for semantic rows.
