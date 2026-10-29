@@ -241,7 +241,7 @@ class ResidentRowLifecycle(Protocol):
     def clear(self) -> None: ...
 
 
-class DecodeReqToTokenPool:
+class DecodeReqToTokenPool(ReqToTokenPool):
     """
     The difference of DecodeReqToTokenPool and ReqToTokenPool is that
     DecodeReqToTokenPool subscribes memory for pre-allocated requests.
@@ -457,6 +457,7 @@ class HybridMambaDecodeReqToTokenPool(HybridReqToTokenPool):
     def clear(self):
         self.free_slots = list(range(1, self._alloc_size))
         self.state.slots.clear()
+
 
 
 @dataclass
