@@ -1130,6 +1130,79 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             checkpoints, self.reqs, self.device, indices=indices
         )
 
+    def _streaming_turn_track_entry(
+        self, *, req: Req, checkpoint_grid: int, state_chunk_size: int
+    ) -> _MambaRadixCacheV2TrackEntry:
+        """A streaming turn resumes off the page grid, so a checkpoint counted from
+        its prefix names no radix page: track the last page boundary the extend
+        crosses at an exact depth, which must leave a full state chunk inside it."""
+        boundary = req.extend_end // checkpoint_grid * checkpoint_grid
+        track_position = req.kv.mamba_next_track_idx
+        if boundary - req.prefix_len < state_chunk_size:
+            return _MambaRadixCacheV2TrackEntry(
+                track_mask=False, track_position=track_position, track_seqlen=-1
+            )
+        self._advance_state_tracking(
+            req, boundary=boundary, track_position=track_position
+        )
+        return _MambaRadixCacheV2TrackEntry(
+            track_mask=True,
+            track_position=track_position,
+            track_seqlen=exact_track_seqlen(boundary),
+        )
+
+    def _advance_state_tracking(
+        self, req: Req, *, boundary: int, track_position: int
+    ) -> None:
+        kv_storage_of(self.req_to_token_pool, self.token_to_kv_pool_allocator).advance(
+            req,
+            tracking=TrackingAdvance(
+                boundary=boundary,
+                last_position=track_position,
+                next_position=(
+                    track_position
+                    if get_exec().mamba.enable_mamba_extra_buffer_lazy
+                    else self.req_to_token_pool.get_mamba_ping_pong_other_idx(
+                        track_position
+                    )
+                ),
+            ),
+        )
+
+    def _collect_deferred_mamba_cow_and_clear(self, reqs):
+        """Collect deferred COW/clear info from requests."""
+        cow_src_tensors = []
+        cow_dst_tensors = []
+        clear_tensors = []
+        for req in reqs:
+            if req.kv.mamba_ping_pong_needs_clear:
+                buf = req.kv.mamba_ping_pong_track_buffer
+                if buf is not None:
+                    # Drop the -1 placeholders (lazy's second slot); clear
+                    # whatever physical slots were freshly recycled in.
+                    fresh_pp = buf[buf != -1]
+                    if fresh_pp.numel() > 0:
+                        clear_tensors.append(fresh_pp)
+                req.kv.mamba_ping_pong_needs_clear = False
+            if req.kv.mamba_slot_clear_queue:
+                clear_tensors.extend(req.kv.mamba_slot_clear_queue)
+                req.kv.mamba_slot_clear_queue = None
+            if req.kv.mamba_cow_src_index is not None:
+                cow_src_tensors.append(req.kv.mamba_cow_src_index)
+                cow_dst_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
+                req.kv.mamba_cow_src_index = None
+                req.kv.mamba_needs_clear = False
+            elif req.kv.mamba_needs_clear:
+                clear_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
+                req.kv.mamba_needs_clear = False
+        self.mamba_cow_src_indices = (
+            torch.cat(cow_src_tensors) if cow_src_tensors else None
+        )
+        self.mamba_cow_dst_indices = (
+            torch.cat(cow_dst_tensors) if cow_dst_tensors else None
+        )
+        self.mamba_clear_indices = torch.cat(clear_tensors) if clear_tensors else None
+
     def mix_with_running(self, running_batch: ScheduleBatch):
         self.forward_mode = ForwardMode.MIXED
         running_bs = running_batch.batch_size()
