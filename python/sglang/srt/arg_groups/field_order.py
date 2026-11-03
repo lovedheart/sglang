@@ -599,5 +599,8 @@ POSITIONAL_FIELD_ORDER = (
     "allow_private_media_hosts",
     "_moe_runner_backend_explicitly_set",
     "_speculative_moe_runner_backend_explicitly_set",
+    "enable_qsa_kv_offload",
+    "qsa_kv_offload_host_size",
+    "qsa_kv_offload_hot_blocks",
 )
 # fmt: on
