@@ -606,5 +606,8 @@ POSITIONAL_FIELD_ORDER = (
     "prefill_delayer_ttft_ticks",
     "prefill_delayer_kv_high_watermark",
     "disable_mamba_decode_tracking",
+    "enable_qsa_kv_offload",
+    "qsa_kv_offload_host_size",
+    "qsa_kv_offload_hot_blocks",
 )
 # fmt: on
