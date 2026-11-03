@@ -616,5 +616,8 @@ POSITIONAL_FIELD_ORDER = (
     "metrics_server_port",
     "kv_cache_dtype_skip_layers",
     "mm_decode_slots",
+    "enable_qsa_kv_offload",
+    "qsa_kv_offload_host_size",
+    "qsa_kv_offload_hot_blocks",
 )
 # fmt: on
