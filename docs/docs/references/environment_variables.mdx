@@ -179,7 +179,7 @@ An idle GPU at 0% utilization that reports its maximum SM clock is paying this o
 | --- | --- | --- |
 | `SGLANG_DEBUG_MEMORY_POOL` | Enable memory pool debugging | `false` |
 | `SGLANG_DEBUG_QSA_KV_OFFLOAD_VERIFY` | With `--enable-qsa-kv-offload`, keep the full GPU K/V pool next to the offloaded one and compare every read-back row against it on each decode, for all batches, not just verify batches. Debug-only; roughly doubles KV memory. | `false` |
-| `SGLANG_ENABLE_QSA_KV_OFFLOAD_TORCH_RESOLVE` | Use the eager torch reference resolve of the QSA K/V offload instead of the fused CUDA-graph-safe one (A/B and debugging; needs `--disable-cuda-graph`) | `false` |
+| `SGLANG_USE_QSA_KV_OFFLOAD_TORCH_RESOLVE` | Use the eager torch reference resolve of the QSA K/V offload instead of the fused CUDA-graph-safe one (A/B and debugging; needs `--disable-cuda-graph`) | `false` |
 | `SGLANG_CLIP_MAX_NEW_TOKENS_ESTIMATION` | Clip max new tokens estimation for memory planning | `4096` |
 | `SGLANG_DECODE_PROJECTION_HEADROOM` | Scale the projected decode peak that admits an `ignore_eos` request; values below 1 count as 1 | `1.0` |
 | `SGLANG_DETOKENIZER_MAX_STATES` | Maximum states for detokenizer | `65536` |
