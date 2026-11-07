@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import heapq
 import math
-import os
-from collections import defaultdict
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable, Optional, Sequence
 
