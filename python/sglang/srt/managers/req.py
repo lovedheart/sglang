@@ -954,6 +954,10 @@ class Req(ReqDllmMixin):
         """Bind request or prefix identities for the active cache backend."""
         self.mm_cache_proof = None
         self.media_prefix_identity = EMPTY_MEDIA_PREFIX
+        # Fork escape hatch: skip salting so text prefixes stay shared across
+        # media changes (single-tenant trust, pre-#47120 radix behaviour).
+        if envs.SGLANG_DISABLE_MM_CACHE_NAMESPACE.get():
+            return
         items = self.multimodal_inputs.mm_items if self.multimodal_inputs else []
         if items and (
             envs.SGLANG_FORCE_MM_KV_NAMESPACE.get()
