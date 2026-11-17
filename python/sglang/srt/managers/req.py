@@ -33,6 +33,7 @@ from sglang.srt.constrained.base_grammar_backend import BaseGrammarObject
 from sglang.srt.disaggregation.base import BaseKVSender
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST, DisaggregationMode
 from sglang.srt.dllm.mixin.req import ReqDllmMixin
+from sglang.srt.environ import envs
 from sglang.srt.managers.embed_types import PositionalEmbeds
 from sglang.srt.managers.kv_hints import KvHintsEnvelope
 from sglang.srt.managers.req_types import (
@@ -916,7 +917,13 @@ class Req(ReqDllmMixin):
         cannot carry its entire digest. Scope both the radix tree and storage
         to the ordered media identities. This deliberately gives up text-prefix
         sharing across different media while preserving same-media reuse.
+
+        SGLANG_DISABLE_MM_CACHE_NAMESPACE skips the binding: the salt gives up
+        all text-prefix sharing across media changes, which is wrong for
+        single-tenant agents that append images to a warm conversation.
         """
+        if envs.SGLANG_DISABLE_MM_CACHE_NAMESPACE.get():
+            return
         if self.multimodal_inputs is not None and self.multimodal_inputs.mm_items:
             identities = tuple(
                 item.cache_key for item in self.multimodal_inputs.mm_items
