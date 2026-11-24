@@ -370,6 +370,32 @@ def host_only_mamba_checkpoint() -> bool:
     return True
 
 
+def int8_ckpt_offload() -> bool:
+    """Whether the int8 checkpoint pool spans GPU + pinned-RAM tiers.
+
+    Like a host-only checkpoint, a RAM checkpoint is a tree value in the
+    host slot, so the tree cores must count it as a match.
+    """
+    mamba = get_exec().mamba
+    return bool(
+        mamba.enable_int8_mamba_checkpoint
+        and mamba.enable_int8_mamba_checkpoint_offload
+    )
+
+
+def _draft_quant_config(draft_model_config: ModelConfig):
+    """The quant config the draft model keeps once built, which its `auto` KV
+    cache dtype resolves from; read before the draft loads."""
+    from sglang.srt.configs.load_config import LoadConfig
+    from sglang.srt.model_loader.loader import built_quant_config
+
+    load_config = LoadConfig(
+        download_dir=get_model().download_dir,
+        model_loader_extra_config=get_model().model_loader_extra_config,
+    )
+    return built_quant_config(draft_model_config, load_config)
+
+
 def draft_loc_space_scale(*, hf_config, use_mla_backend: bool, dcp_size: int) -> int:
     execution_width = (
         mla_attention_dcp_size(hf_config, dcp_size=dcp_size, is_nextn=True)
