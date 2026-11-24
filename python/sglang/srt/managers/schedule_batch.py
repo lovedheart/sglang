@@ -1229,6 +1229,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 cow_src_tensors.append(req.kv.mamba_cow_src_index)
                 cow_dst_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
                 req.kv.mamba_cow_src_index = None
+                req.kv.mamba_cow_src_promoted = False
                 req.kv.mamba_needs_clear = False
             elif req.kv.mamba_needs_clear:
                 clear_tensors.append(req.kv.mamba_pool_idx.unsqueeze(0))
