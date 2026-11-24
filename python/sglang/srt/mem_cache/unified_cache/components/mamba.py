@@ -1179,6 +1179,23 @@ class MambaComponent(TreeComponent):
                 return cache_len
 
         storage, sub_pool = self._state()
+        pool = storage.checkpoint_pool(sub_pool)
+        # A tiered pool must know its slot's tier to route a spill to the RAM
+        # path, but reading the id is a D2H sync that waits on every queued
+        # kernel — in decode that serialises the pipeline behind each store.
+        # The allocator is device-first, so the host-side free count decides
+        # the tier up front: a store taken while the GPU tier has a free row
+        # is provably a GPU slot and needs no read at all. Only a genuine
+        # spill (GPU tier full) pays for the id.
+        # (A group pre-allocation hands out a fixed batch whose tier mix is
+        # decided at begin time, so the counter only decides outside a group.
+        # The checkpoint pool is never group-allocated; this keeps the fast
+        # path honest if that ever changes.)
+        device_free_before = (
+            pool.device_available_size()
+            if pool.host_slots > 0 and not pool.allocator.alloc_group_open
+            else -1
+        )
         slot = storage.take_checkpoint_slot(sub_pool)
         if slot is None and not self._reuse_checkpoint(
             req=req, params=params, length=cache_len
@@ -1196,6 +1213,13 @@ class MambaComponent(TreeComponent):
             if finished_state is not None:
                 return cache_len if params.mamba_reuse_value is not None else 0
             return self._skip_checkpoint(params=params, cache_len=cache_len)
+        if pool.host_slots > 0 and device_free_before <= 0:
+            # Tier undecidable up front (device tier full, or a group batch in
+            # flight): read the id. This is the only path that syncs, and in a
+            # healthy tiered pool it is as rare as a spill.
+            ckpt_id = int(slot.reshape(-1)[0].item())
+        else:
+            ckpt_id = None
 
         if replacement is not None:
             src = storage.donate_tracking_slot(sub_pool, req, replacement)
@@ -1203,22 +1227,21 @@ class MambaComponent(TreeComponent):
             src = finished_state
         else:
             src = req.kv.mamba_pool_idx.view(-1)
-        pool = storage.checkpoint_pool(sub_pool)
-        ckpt_id = None
-        if pool.host_slots > 0:
-            # Only the tiered pool can name a RAM slot; keep the GPU-only
-            # config free of this per-store D2H sync.
-            ckpt_id = int(slot.reshape(-1)[0].item())
-        storage.store_checkpoint(sub_pool, src, slot, ckpt_id=ckpt_id)
-        if replacement is not None:
-            storage.free_state_slots(sub_pool, src)
         if ckpt_id is not None and pool.is_host_slot(ckpt_id):
             # The checkpoint landed in the RAM tier: bind the host value.
             self._ram_ckpts_issued += 1
             params.mamba_host_value = slot
             logger.debug("int8 checkpoint spilled to RAM slot %d", ckpt_id)
+            storage.store_checkpoint(sub_pool, src, slot, ckpt_id=ckpt_id)
         else:
             params.mamba_value = slot
+            # Only a saturated device tier can yield a RAM id, and that case
+            # took the branch above; assume_device keeps the store sync-free.
+            storage.store_checkpoint(
+                sub_pool, src, slot, ckpt_id=ckpt_id, assume_device=True
+            )
+        if replacement is not None:
+            storage.free_state_slots(sub_pool, src)
         return cache_len
 
     def _skip_checkpoint(self, params: InsertParams, cache_len: int) -> int:
