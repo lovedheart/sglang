@@ -14,6 +14,8 @@ import torch.nn.functional as F
 from torch import nn
 import triton
 import triton.language as tl
+from torch import nn
+
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig, Qwen4ExpTextConfig
 from sglang.srt.distributed import tensor_model_parallel_all_reduce
