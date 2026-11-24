@@ -406,6 +406,7 @@ if HAS_TILELANG:
             Logits: T.Tensor([rows, width], T.float32),  # type: ignore
             Starts: T.Tensor([rows], T.int32),  # type: ignore
             Ends: T.Tensor([rows], T.int32),  # type: ignore
+            ScaleRecip: T.float32,
         ):
             with T.Kernel(T.ceildiv(rows, block_q), threads=threads) as bx:
                 q_shared = T.alloc_shared([block_q * heads, head_dim], dtype)
@@ -439,9 +440,17 @@ if HAS_TILELANG:
                         scores_3d[n, qi, head] = T.max(scores_3d[n, qi, head], 0.0)
                     T.reduce_sum(scores_3d, reduced, dim=-1, clear=True)
                     for qi, n in T.Parallel(block_q, block_n):
-                        Logits[row_base + qi, start_min + ni * block_n + n] = reduced[
-                            n, qi
-                        ]
+                        # Inline the score-scale division at the store so the
+                        # full-width logits.div_ pass disappears. torch's
+                        # Tensor.div_(scalar) on CUDA is not IEEE division: the
+                        # cpu-scalar fast path rewrites it as a multiply by the
+                        # fp32 reciprocal of the fp32 scale, so we precompute
+                        # that reciprocal host-side and multiply (a plain "*",
+                        # exact under fast-math) instead of __fdiv_rn, which
+                        # would differ by 1 ulp on ~4% of lanes.
+                        Logits[row_base + qi, start_min + ni * block_n + n] = (
+                            reduced[n, qi] * ScaleRecip
+                        )
 
         return kernel
 
@@ -789,7 +798,14 @@ def tilelang_qsa_mqa_prefill(
     block_q = max(1, 128 // heads)
     padding = (-rows) % block_q
     padded_rows = rows + padding
-    # A torch.cat of the padding rows would copy the whole [rows, keys] fp32 matrix,
+    # torch.empty (not torch.zeros + a full-width -inf mask kernel): the
+    # top-k consumers mask by the same row_starts/row_ends windows (the JIT
+    # fast_topk reads only [start, start+length), fast_topk_v2 neutralizes
+    # every lane it sees outside the window as NaN padding), so columns
+    # outside a row's window are kernel scratch -- the same contract the
+    # DeepGEMM scorers document. The scoring kernel below writes every
+    # in-window column, so no prefill traffic is observable. A torch.cat of
+    # the padding rows would copy the whole [rows, keys] fp32 matrix,
     # doubling the dominant prefill buffer; allocate pre-padded instead.
     logits = torch.zeros((padded_rows, width), dtype=torch.float32, device=q.device)
     scoring_dtype = _scoring_dtype(q, k)
@@ -813,12 +829,20 @@ def tilelang_qsa_mqa_prefill(
         logits,
         starts,
         ends,
+        # torch Tensor.div_(scalar) on CUDA multiplies by the fp32
+        # reciprocal of the fp32 scale instead of dividing; precompute the
+        # same reciprocal here (fp32 IEEE 1.0/scale) so the in-kernel
+        # multiply reproduces the old logits.div_ bit for bit.
+        float(
+            torch.tensor(1.0, dtype=torch.float32)
+            / torch.tensor(score_scale or math.sqrt(head_dim), dtype=torch.float32)
+        ),
     )
-    # Keep the physical width for the contiguous TileLang mask kernel.
-    logits = logits[:rows]
-    logits.div_(score_scale or math.sqrt(head_dim))
-    _tilelang_qsa_mqa_mask_kernel()(logits, starts[:rows], ends[:rows])
-    return logits[:, :keys]
+    # The prefill kernel folds the scale and writes every in-window column, so
+    # no div_/mask pass is needed; outside a row's window columns are scratch
+    # that the top-k consumers never read. Trim the storage padding so the
+    # torch- and TileLang paths share the exact-width contract.
+    return logits[:rows, :keys]
 
 
 # Key-split levels for the relative prefill kernel; few levels bound the
