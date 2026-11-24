@@ -5420,15 +5420,19 @@ class Scheduler(
         if borrowed_session_slot or (kv_before is not None and req.kv is not kv_before):
             return
         if req.kv.mamba_cow_src_index is not None:
-            ckpt_pool = self.token_to_kv_pool_allocator.state.ckpt_pool
-            if ckpt_pool is not None:
+            if req.kv.mamba_cow_src_promoted:
                 # A promoted RAM-checkpoint slot is pool-owned until the COW
-                # consumes it; an abandoned match must return it (no-op for
-                # tree-owned sources).
-                ckpt_pool.release_promotion(
-                    int(req.kv.mamba_cow_src_index.reshape(-1)[0])
-                )
+                # consumes it; an abandoned match must return it. The flag is
+                # per-request ownership — a pool-wide pending count would
+                # free a promotion another request staged into the same
+                # recycled slot id.
+                ckpt_pool = self.token_to_kv_pool_allocator.state.ckpt_pool
+                if ckpt_pool is not None:
+                    ckpt_pool.release_promotion(
+                        int(req.kv.mamba_cow_src_index.reshape(-1)[0])
+                    )
         req.kv.mamba_cow_src_index = None
+        req.kv.mamba_cow_src_promoted = False
         req.kv.mamba_needs_clear = False
         if req.kv.holds_mamba and not had_mamba_before:
             kv_storage_of(
