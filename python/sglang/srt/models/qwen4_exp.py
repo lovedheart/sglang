@@ -15,6 +15,8 @@ import torch.nn.functional as F
 from torch import nn
 import triton
 import triton.language as tl
+from torch import nn
+
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.kernels.ops.quantization.fp4_fake_quant import fake_quant_compressed_kv
 from sglang.srt.configs.qwen4_exp import (
