@@ -34,6 +34,11 @@ del _fn
 
 register_op("layernorm.grouped_gemma_rmsnorm", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("layernorm.rmsnorm_fanout", KernelBackend.CUTE_DSL, spec.CUDA_SM10X)
+register_op(
+    "layernorm.grouped_gemma_rmsnorm_mxfp8",
+    KernelBackend.JIT,
+    spec.CUDA_SM100_PLUS,
+)
 
 # One dispatcher: the generic two-launch kernels, the SM90 single-pass kernels
 # (hy4_ihc_single_pass) with single_pass=True, and the thread-block-cluster kernel
