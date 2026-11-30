@@ -178,6 +178,9 @@ class ReqKvInfo:
     mamba_prev_track_seqlen: Optional[int] = None
     # Deferred COW: source mamba pool index from radix cache node (copy on forward stream)
     mamba_cow_src_index: Optional[torch.Tensor] = None
+    # The staged CoW source is a pool-owned promoted checkpoint slot (vs a
+    # tree-owned row), so dropping it must release_promotion for THIS req only.
+    mamba_cow_src_promoted: bool = False
     # Deferred clear: newly allocated mamba slot needs zeroing on forward stream
     mamba_needs_clear: bool = False
     # Deferred clear: freshly allocated ping-pong track slots need zeroing on the
@@ -307,6 +310,7 @@ class ReqKvInfo:
         self.mamba_last_track_seqlen = None
         self.mamba_prev_track_seqlen = None
         self.mamba_cow_src_index = None
+        self.mamba_cow_src_promoted = False
         self.mamba_needs_clear = False
         self.mamba_ping_pong_needs_clear = False
         self.kv_committed_len = 0
