@@ -354,11 +354,11 @@ class TestNVFP4KVCacheMethod(CustomTestCase):
         )
 
     def test_draft_runner_negotiates_the_draft_backends(self):
-        from sglang.srt.mem_cache import kv_cache_configurator as kcc
         from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
             KVCacheAttentionAccessKind,
             NVFP4KVCacheMethod,
         )
+        from sglang.srt.mem_cache import kv_cache_configurator as kcc
 
         # A named draft backend serves both draft phases, so the draft pool
         # must size its aux buffers for the draft backend (native FP4), not
@@ -405,11 +405,11 @@ class TestNVFP4KVCacheMethod(CustomTestCase):
         hasattr(torch, "float4_e2m1fn_x2"), "FP4 storage dtype required"
     )
     def test_qsa_draft_runner_negotiates_gather_dequant(self):
-        from sglang.srt.mem_cache import kv_cache_configurator as kcc
         from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
             KVCacheAttentionAccessKind,
             NVFP4KVCacheMethod,
         )
+        from sglang.srt.mem_cache import kv_cache_configurator as kcc
 
         # A QSA draft (Qwen3.8-Flash-Next NEXTN) always reads its own pool
         # through the QSA gather-dequant path, whatever backends the target
