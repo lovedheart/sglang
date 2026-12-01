@@ -68,6 +68,12 @@ class Sm12xNvfp4W4A16MoeQuantInfo(MoeQuantInfo):
     # (1 / input_scale); see _prepare_sm12x_w4a16_weights for their derivation.
     a13_gs: torch.Tensor | None = None
     a2_gs: torch.Tensor | None = None
+    # MXFP6 arm (sm12x_mxfp6_moe Triton grouped kernels) replaces the NVFP4
+    # payload wholesale on layers quantized to e2m3 + UE8M0 1x32 scales.
+    # Each is ((3 byte-plane views [E*N, K//4] uint8, scales [E*N, K//32]
+    # uint8)) for w13 [E,2I,H] and w2 [E,H,I].
+    mxfp6_w13: tuple | None = None
+    mxfp6_w2: tuple | None = None
 
 
 # Scratch buffers are keyed by (bucket tokens, hidden, inter, N13, experts,
@@ -244,6 +250,35 @@ def _map_to_bucket(num_tokens: int, max_num_tokens: int) -> int:
     return 1 << (num_tokens - 1).bit_length()
 
 
+def _run_sm12x_mxfp6(hidden, topk_ids, topk_weights, quant_info):
+    """MXFP6 arm: Triton grouped kernels, exact token count (no bucketing).
+
+    Shared experts must already run outside the kernel (asserted upstream)."""
+    from sglang.kernels.ops.moe.sm12x_mxfp6_moe import run_moe_mxfp6
+
+    w2_sf = quant_info.mxfp6_w2[1]
+    inter = w2_sf.shape[1] * 32
+    min_prefill = envs.SGLANG_SM12X_MXFP6_W6A8_PREFILL_MIN_TOKENS.get()
+    # W6A8 (FP8 activations, block-scaled MMA) beats W6A16 at *every* size on
+    # real L46 weights (44 us vs 128 us per layer at M=1, 153 us vs 350 us at
+    # M=4); the old "W6A16 wins below ~256 tokens" note came from a harness
+    # with undersized weight planes.  W6A16 now only serves as an explicit
+    # accuracy fallback: set the threshold above the decode batch size.
+    prefill = min_prefill <= 0 or hidden.shape[0] >= min_prefill
+    out = run_moe_mxfp6(
+        hidden,
+        topk_ids.to(torch.int32),
+        topk_weights,
+        quant_info.mxfp6_w13,
+        quant_info.mxfp6_w2,
+        inter=inter,
+        prefill=prefill,
+    )
+    from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
+
+    return StandardCombineInput(hidden_states=out)
+
+
 def _pad_rows(x: torch.Tensor, rows: int, dtype: torch.dtype, pad_value: float):
     """Cast to ``dtype`` and pad to ``rows`` total rows along dim 0."""
     if x.shape[0] == rows:
@@ -289,6 +324,8 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
     topk_ids = topk_output.topk_ids
 
     t, h = hidden.shape
+    if quant_info.mxfp6_w13 is not None:
+        return _run_sm12x_mxfp6(hidden, topk_ids, topk_weights, quant_info)
     e, n13, _ = quant_info.w13.shape
     i = quant_info.w2.shape[2] * 2
     topk = topk_ids.shape[1]
