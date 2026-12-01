@@ -1340,6 +1340,17 @@ class Qwen3NextForCausalLM(nn.Module):
         for name, loaded_weight in weights:
             if self._is_unused_checkpoint_weight(name, is_mtp):
                 continue
+            # MXFP6 MoE sidecar tensors reuse the fp8-blockwise naming under
+            # the stacked bf16 expert names ("mlp.experts.gate_up_proj.
+            # weight" / ".weight_scale", same for down_proj). They are read
+            # straight from the checkpoint files in
+            # process_weights_after_loading; skip them here so they never hit
+            # the stacked/expert weight branches or the scalar-scale guard.
+            if (
+                ".mlp.experts.gate_up_proj." in name
+                or ".mlp.experts.down_proj." in name
+            ):
+                continue
             if is_mtp:
                 if name in [
                     "mtp.fc.weight",
