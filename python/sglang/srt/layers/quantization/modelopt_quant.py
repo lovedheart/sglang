@@ -342,7 +342,10 @@ class ModelOptQuantConfig(QuantizationConfig):
             if self.is_layer_excluded(prefix):
                 # Falls back to default unquantized MoE
                 return None
-            return Moe(self)
+            method = Moe(self)
+            if isinstance(method, ModelOptNvFp4FusedMoEMethod):
+                _mxfp6_env_tag(method, prefix)
+            return method
         return None
 
     @classmethod
@@ -809,6 +812,52 @@ _BLOCK_FP8_ALGOS = ("FP8_PB_WO", "FP8_BLOCK_SCALES")
 # kernels; if they are unavailable the run fails loudly instead of misreading
 # the weights as e4m3.
 E3M4_BLOCK_FP8_ALGO = "FP8_PB_WO_E3M4"
+# MXFP6 (e2m3 codes, one UE8M0 scale per 1x32 block) MoE experts, baked into
+# the checkpoint by an offline builder. The experts payload rides on separate
+# sidecar tensors in fp8-blockwise naming under the bf16 stacked expert
+# names: `...mlp.experts.gate_up_proj.weight` ([E*2I, 3H/4] uint8, a
+# contiguous 6-bit bitstream) + `gate_up_proj.weight_scale` (e8m0), and the
+# same pair for `down_proj`. So the generic FusedMoE weight
+# pipeline never sees them; the sm12x_nvfp4_bf16 runner reads them directly
+# in process_weights_after_loading and takes its MXFP6 arm for the layer.
+MXFP6_MOE_ALGO = "MXFP6_PB_WO_E2M3"
+_MXFP6_MOE_LAYER_RE = re.compile(r"layers\.(\d+)\.mlp\.experts$")
+
+
+def _collect_mxfp6_moe_layer_ids(quantized_layers: Dict[str, Dict[str, Any]]) -> set:
+    return {
+        int(m.group(1))
+        for key, info in quantized_layers.items()
+        if info.get("quant_algo", "").upper() == MXFP6_MOE_ALGO
+        for m in [_MXFP6_MOE_LAYER_RE.search(key)]
+        if m
+    }
+
+
+_DRAFT_MOE_PREFIX_RE = re.compile(r"(?:^|\.)mtp\.")
+
+
+def _is_draft_moe_prefix(prefix: str) -> bool:
+    # A speculative-decode (MTP/NEXTN) subtree renumbers its own layers from
+    # 0, so the ids in the served checkpoint's MXFP6 declaration -- and in
+    # SGLANG_SM12X_MXFP6_LAYERS -- name the target model, never the draft.
+    return bool(_DRAFT_MOE_PREFIX_RE.search(prefix))
+
+
+def _mxfp6_env_tag(method, prefix: str) -> None:
+    """Tag a W4A16/NVFP4 MoE method to be requantized to MXFP6 from
+    ``SGLANG_SM12X_MXFP6_BF16_SRC`` at load time when its layer id is listed
+    in ``SGLANG_SM12X_MXFP6_LAYERS``. Gating on the module prefix (not the
+    runtime layer_id) keeps draft models, whose single layer is also id 0,
+    off the MXFP6 arm."""
+    spec = envs.SGLANG_SM12X_MXFP6_LAYERS.get()
+    if not spec or _is_draft_moe_prefix(prefix):
+        return
+    m = _MXFP6_MOE_LAYER_RE.search(prefix)
+    if m is not None and int(m.group(1)) in {
+        int(v) for v in spec.replace(" ", "").split(",")
+    }:
+        method.mxfp6_env_layer_id = int(m.group(1))
 
 
 class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
@@ -826,9 +875,11 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
         mxfp8_config: Fp8Config,
         fp8_block_config: Fp8Config,
         mxfp8_linear_config: Optional[Fp8Config] = None,
+        mxfp6_moe_layer_ids: Optional[set] = None,
     ) -> None:
         super().__init__(kv_cache_quant_algo, exclude_modules, packed_modules_mapping)
         self.quantized_layers = quantized_layers
+        self.mxfp6_moe_layer_ids = mxfp6_moe_layer_ids or set()
         self.fp8_config = fp8_config
         self.mxfp8_config = mxfp8_config
         self.mxfp8_linear_config = mxfp8_linear_config or mxfp8_config
@@ -1023,11 +1074,22 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
         )
         nvfp4a16_config.is_w4a16 = True
 
+        mxfp6_moe_layer_ids = _collect_mxfp6_moe_layer_ids(quantized_layers)
+        if mxfp6_moe_layer_ids:
+            logger.info(
+                "*** MXFP6 MoE layers declared by the checkpoint: %s "
+                "(algo %s, e2m3 codes + UE8M0 1x32 scales; served by the "
+                "sm12x_nvfp4_bf16 runner's MXFP6 arm). ***",
+                sorted(mxfp6_moe_layer_ids),
+                MXFP6_MOE_ALGO,
+            )
+
         return cls(
             kv_cache_quant_algo=kv_cache_quant_algo,
             exclude_modules=exclude_modules,
             packed_modules_mapping=packed_modules_mapping,
             quantized_layers=quantized_layers,
+            mxfp6_moe_layer_ids=mxfp6_moe_layer_ids,
             fp8_config=fp8_config,
             mxfp8_config=mxfp8_config,
             fp8_block_config=fp8_block_config,
@@ -1214,10 +1276,29 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                     "block-FP8 Linear layers; the sm120 e3m4 kernels have no "
                     "FusedMoE path."
                 )
+            if quant_algo == MXFP6_MOE_ALGO:
+                if _is_draft_moe_prefix(prefix):
+                    # The draft renumbers its layer from 0; the target's
+                    # baked MXFP6 declaration does not apply, and the draft
+                    # checkpoint carries no sidecar. Keep it on NVFP4.
+                    return ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
+                m = re.search(r"layers\.(\d+)\.", prefix)
+                if m is None:
+                    raise ValueError(
+                        f"{prefix}: {MXFP6_MOE_ALGO} declared but the layer id "
+                        "cannot be parsed from the module prefix."
+                    )
+                method = ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
+                method.mxfp6_baked_layer_id = int(m.group(1))
+                return method
             if quant_algo == "NVFP4":
-                return ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
+                method = ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
+                _mxfp6_env_tag(method, prefix)
+                return method
             if quant_algo == "W4A16_NVFP4":
-                return ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
+                method = ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
+                _mxfp6_env_tag(method, prefix)
+                return method
             if quant_algo == "W4A8_MXFP4_FP8":
                 # MXFP4 packed e2m1 experts + e8m0 g32 scales, MXFP8 dynamic
                 # activations at runtime (true W4A8). The checkpoint tensors
@@ -1841,7 +1922,9 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             if isinstance(layer, FusedMoE):
                 if self.is_layer_excluded(prefix):
                     return None
-                return ModelOptNvFp4FusedMoEMethod(self)
+                method = ModelOptNvFp4FusedMoEMethod(self)
+                _mxfp6_env_tag(method, prefix)
+                return method
             return None
 
         return self._get_quant_method(
@@ -2749,6 +2832,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         weight_loader = self.prepare_weight_loader(
             layer, extra_weight_attrs.get("weight_loader")
         )
+        if getattr(self, "mxfp6_baked_layer_id", None) is not None:
+            # This layer's experts are baked as MXFP6 sidecar tensors in the
+            # checkpoint; the NVFP4 payload is never loaded from it (see
+            # _attach_baked_sm12x_mxfp6), so drop the checkpoint writes.
+            def weight_loader(*args, **kwargs):
+                return None
+
         moe_runner_backend = self._moe_runner_backend
         if moe_runner_backend.is_flashinfer_megamoe():
             from sglang.srt.layers.moe.flashinfer_megamoe import (
@@ -2892,6 +2982,21 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         w2_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
+        if getattr(self, "mxfp6_baked_layer_id", None) is not None:
+            # Keep the logical shapes as the sidecar's shape witness, but do
+            # not hold the NVFP4 payload/scales the MXFP6 arm replaces.
+            layer._sm12x_mxfp6_shapes = (
+                tuple(layer.w13_weight.shape),
+                tuple(layer.w2_weight.shape),
+            )
+            for name in (
+                "w13_weight",
+                "w2_weight",
+                "w13_weight_scale",
+                "w2_weight_scale",
+            ):
+                getattr(layer, name).data = getattr(layer, name).data.new_empty(0)
+
     def _build_mega_moe_weights(self, layer: torch.nn.Module) -> None:
         assert not self.use_flashinfer_trtllm_weight_layout, (
             "MegaMoE NVFP4 weights must use canonical W13 layout"
@@ -2988,6 +3093,180 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer._sm12x_gs_fold = folded
         return folded
 
+    def _attach_baked_sm12x_mxfp6(self, layer: torch.nn.Module, layer_id: int) -> bool:
+        """Load the sidecar MXFP6 tensors this checkpoint bakes for layer
+        ``layer_id`` onto the layer as ``(planes, scales)`` and free the
+        NVFP4 packed payload. Shapes are checked against the layer's packed
+        NVFP4 params, so a mismatched builder fails loudly at load."""
+        import os
+
+        from safetensors import safe_open
+
+        from sglang.srt.runtime_context import get_server_args
+
+        model_path = get_server_args().model_path
+        index_path = os.path.join(model_path, "model.safetensors.index.json")
+        if not os.path.exists(index_path):
+            raise RuntimeError(
+                f"MXFP6 layer {layer_id}: no safetensors index under {model_path}"
+            )
+        import json
+
+        with open(index_path) as fh:
+            weight_map = json.load(fh)["weight_map"]
+
+        base = f"layers.{layer_id}.mlp.experts."
+
+        def _w_shape(which: int):
+            saved = getattr(layer, "_sm12x_mxfp6_shapes", None)
+            if saved is not None:
+                return saved[which]
+            t = layer.w13_weight if which == 0 else layer.w2_weight
+            return tuple(t.shape)
+
+        def _load(suffix: str):
+            key = next((k for k in weight_map if k.endswith(base + suffix)), None)
+            if key is None:
+                raise RuntimeError(
+                    f"MXFP6 layer {layer_id}: {base + suffix} declared by "
+                    f"quantized_layers but missing from {index_path}"
+                )
+            shard = weight_map[key]
+            with safe_open(
+                shard if os.path.isabs(shard) else os.path.join(model_path, shard),
+                framework="pt",
+                device="cuda",
+            ) as f:
+                return f.get_tensor(key)
+
+        def _planeweight(proj: str, rows: int, cols: int):
+            # On disk the payload is a contiguous 6-bit bitstream: uint8
+            # [rows, 3*cols/4], 4 codes per 3 bytes, row-major (the 6-bit
+            # analogue of nvfp4's [rows, cols/2] packing). De-interleave the
+            # 3 byte lanes into the byte-aligned planes the GEMM decodes.
+            packed = _load(f"{proj}.weight")
+            scale = _load(f"{proj}.weight_scale")
+            assert packed.dtype == torch.uint8 and tuple(packed.shape) == (
+                rows,
+                3 * (cols // 4),
+            ), (
+                f"MXFP6 layer {layer_id}: {proj}.weight shape "
+                f"{tuple(packed.shape)} ({packed.dtype}) != uint8 "
+                f"({rows}, {3 * (cols // 4)})"
+            )
+            assert scale.dtype == torch.uint8 and tuple(scale.shape) == (
+                rows,
+                cols // 32,
+            ), f"MXFP6 layer {layer_id}: {proj}.weight_scale shape mismatch"
+            lanes = packed.view(rows, cols // 4, 3)
+            planes = [lanes[..., i].contiguous() for i in range(3)]
+            return planes, scale
+
+        layer.mxfp6_w13 = _planeweight(
+            "gate_up_proj",
+            *(lambda s: (s[0] * s[1], s[2] * 2))(_w_shape(0)),
+        )
+        layer.mxfp6_w2 = _planeweight(
+            "down_proj",
+            *(lambda s: (s[0] * s[1], s[2] * 2))(_w_shape(1)),
+        )
+        # this layer never runs the packed NVFP4 path; free its payload (a
+        # baked layer's payload was never allocated in the first place)
+        if layer.w13_weight.numel():
+            layer.w13_weight.data = layer.w13_weight.data.new_empty(0)
+        if layer.w2_weight.numel():
+            layer.w2_weight.data = layer.w2_weight.data.new_empty(0)
+        nbytes = sum(
+            t.numel() for w in (layer.mxfp6_w13, layer.mxfp6_w2) for t in (*w[0], w[1])
+        )
+        logger.info(
+            "MXFP6 layer %d: %.2f GiB weights loaded from checkpoint %s",
+            layer_id,
+            nbytes / 2**30,
+            model_path,
+        )
+        return True
+
+    def _maybe_attach_sm12x_mxfp6(self, layer: torch.nn.Module) -> bool:
+        """Populate ``layer.mxfp6_w13/w2`` for this layer, either from
+        checkpoint-baked MXFP6 tensors (algo ``MXFP6_PB_WO_E2M3``) or by
+        quantizing env-listed layers from the BF16 source checkpoint
+        (``SGLANG_SM12X_MXFP6_LAYERS`` / ``_BF16_SRC``). Both arms tag the
+        method by module prefix in ``get_quant_method``, so draft (mtp.*)
+        layers never take them. The sm12x_nvfp4_bf16 runner then takes its
+        MXFP6 arm for this layer."""
+        baked_id = getattr(self, "mxfp6_baked_layer_id", None)
+        if baked_id is not None:
+            return self._attach_baked_sm12x_mxfp6(layer, baked_id)
+        env_id = getattr(self, "mxfp6_env_layer_id", None)
+        if env_id is None:
+            return False
+        src = envs.SGLANG_SM12X_MXFP6_BF16_SRC.get()
+        if not src:
+            raise RuntimeError(
+                "SGLANG_SM12X_MXFP6_LAYERS requires SGLANG_SM12X_MXFP6_BF16_SRC "
+                "pointing at the original BF16 checkpoint; requantizing from "
+                "the served NVFP4 weights would stack its error on top."
+            )
+        import json
+        import os
+
+        from safetensors import safe_open
+
+        from sglang.kernels.ops.moe.sm12x_mxfp6_moe import quantize_mxfp6
+
+        with open(os.path.join(src, "model.safetensors.index.json")) as fh:
+            index = json.load(fh)["weight_map"]
+
+        def _quant(suffix: str, rows: int, cols: int):
+            key = next(
+                k for k in index if k.endswith(f"layers.{env_id}.mlp.experts.{suffix}")
+            )
+            planes: list[list[torch.Tensor]] = []
+            scales: list[torch.Tensor] = []
+            path = index[key]
+            with safe_open(
+                path if os.path.isabs(path) else os.path.join(src, path),
+                framework="pt",
+                device="cuda",
+            ) as f:
+                for e in range(layer.w13_weight.shape[0]):
+                    w = f.get_slice(key)[e].to(torch.float32)
+                    assert w.shape == (rows, cols)
+                    p, s = quantize_mxfp6(w)
+                    planes.append(p)
+                    scales.append(s)
+            return (
+                [torch.cat(p, 0) for p in zip(*planes)],
+                torch.cat(scales, 0),
+            )
+
+        layer.mxfp6_w13 = _quant(
+            "gate_up_proj", layer.w13_weight.shape[1], layer.w13_weight.shape[2] * 2
+        )
+        layer.mxfp6_w2 = _quant(
+            "down_proj", layer.w2_weight.shape[1], layer.w2_weight.shape[2] * 2
+        )
+        # this layer never runs the packed NVFP4 path; free its payload
+        layer.w13_weight.data = layer.w13_weight.data.new_empty(0)
+        layer.w2_weight.data = layer.w2_weight.data.new_empty(0)
+        nbytes = sum(
+            p.numel()
+            for p in (
+                *layer.mxfp6_w13[0],
+                layer.mxfp6_w13[1],
+                *layer.mxfp6_w2[0],
+                layer.mxfp6_w2[1],
+            )
+        )
+        logger.info(
+            "MXFP6 layer %d: %.2f GiB weights from %s",
+            env_id,
+            nbytes / 2**30,
+            src,
+        )
+        return True
+
     def _prepare_sm12x_w4a16_weights(self, layer: torch.nn.Module) -> None:
         """Prepare raw checkpoint FP4 weights for the SM12x W4A16 kernel.
 
@@ -2995,6 +3274,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         only the e4m3 block scales are swizzled into the kernel's 128x4 layout.
         The gate/up global-scale fold is in ``_sm12x_global_scales``.
         """
+        if self._maybe_attach_sm12x_mxfp6(layer):
+            return
         hybrid = (
             envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get() > 0
             and layer.moe_runner_config.is_gated
@@ -3046,10 +3327,18 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
-        if self._implicit_cutlass and layer.moe_runner_config.is_gated:
+        if (
+            self._implicit_cutlass
+            and layer.moe_runner_config.is_gated
+            and getattr(self, "mxfp6_baked_layer_id", None) is None
+        ):
+            # Baked MXFP6 layers never load NVFP4 global scales, so the
+            # uninitialized w13_weight_scale_2 must not be inspected.
             _check_implicit_cutlass_global_scales(layer.w13_weight_scale_2)
-        if getattr(layer, "inference_moe_w13_interleaved", False) and not getattr(
-            layer, "_w13_deinterleaved", False
+        if (
+            getattr(self, "mxfp6_baked_layer_id", None) is None
+            and getattr(layer, "inference_moe_w13_interleaved", False)
+            and not getattr(layer, "_w13_deinterleaved", False)
         ):
             up_first = self.use_flashinfer_trtllm_weight_layout
             layer.w13_weight.data = deinterleave_w13(
@@ -3596,6 +3885,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 w2_gs=layer.w2_weight_scale_2.data,
                 a13_gs=getattr(layer, "w4a4_a13_gs", None),
                 a2_gs=getattr(layer, "w4a4_a2_gs", None),
+                mxfp6_w13=getattr(layer, "mxfp6_w13", None),
+                mxfp6_w2=getattr(layer, "mxfp6_w2", None),
             )
             return self.runner.run(dispatch_output, quant_info)
 
