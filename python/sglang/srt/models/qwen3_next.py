@@ -1324,6 +1324,17 @@ class Qwen3NextForCausalLM(nn.Module):
         params_dict = dict(self.named_parameters())
         loaded_params: Set[str] = set()
         for name, loaded_weight in weights:
+            # MXFP6 MoE sidecar tensors reuse the fp8-blockwise naming under
+            # the stacked bf16 expert names ("mlp.experts.gate_up_proj.
+            # weight" / ".weight_scale", same for down_proj). They are read
+            # straight from the checkpoint files in
+            # process_weights_after_loading; skip them here so they never hit
+            # the stacked/expert weight branches or the scalar-scale guard.
+            if (
+                ".mlp.experts.gate_up_proj." in name
+                or ".mlp.experts.down_proj." in name
+            ):
+                continue
             if is_mtp:
                 if "mtp" not in name:
                     continue

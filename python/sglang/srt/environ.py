@@ -1664,6 +1664,21 @@ class Envs:
     # safe margin, but the W4A4 arm quantizes activations (slightly less
     # accurate), so enabling it stays a deliberate accuracy tradeoff.
     SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS = EnvInt(0)
+    # With --moe-runner-backend sm12x_nvfp4_bf16 and MXFP6-quantized weights
+    # on the layer, route batches of at least this many tokens through the
+    # W6A8 grouped kernel (FP8-e4m3 activations, 1x128 FP32 scales).  The
+    # default 0 runs W6A8 at every size (it is faster than W6A16 everywhere,
+    # including decode); set a positive threshold to keep smaller batches on
+    # the W6A16 arm, which avoids the activation quantization error.
+    SGLANG_SM12X_MXFP6_W6A8_PREFILL_MIN_TOKENS = EnvInt(0)
+    # Comma-separated MoE layer ids to load as MXFP6-e2m3 (weight-only) under
+    # --moe-runner-backend sm12x_nvfp4_bf16, replacing the packed NVFP4 path
+    # for those layers.  Requires SGLANG_SM12X_MXFP6_BF16_SRC.
+    SGLANG_SM12X_MXFP6_LAYERS = EnvStr(None)
+    # Directory of the original BF16 checkpoint (model.safetensors.index.json)
+    # the MXFP6 layers are quantized from; requantizing from the served NVFP4
+    # weights would stack its error on top.
+    SGLANG_SM12X_MXFP6_BF16_SRC = EnvStr(None)
     # Launch the TRT-LLM MoE grouped GEMMs with PDL only at or below this
     # token count.
     SGLANG_TRTLLM_MOE_PDL_MAX_TOKENS = EnvInt(8192)
