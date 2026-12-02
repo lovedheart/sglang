@@ -2614,6 +2614,7 @@ def _make_chunk_prefill_backend(prefix_lens, extend_lens, req_pool_indices, seed
     backend.token_to_kv_pool = Pool()
     backend.req_to_token_pool = SimpleNamespace(req_to_token=table)
     backend.kv_cache_quant_method = None
+    backend.qsa_profile = None
     backend.forward_metadata = None
 
     query_rows = max(sum(extend_lens), 1)
