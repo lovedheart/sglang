@@ -1686,6 +1686,12 @@ class Envs:
     # including decode); set a positive threshold to keep smaller batches on
     # the W6A16 arm, which avoids the activation quantization error.
     SGLANG_SM12X_MXFP6_W6A8_PREFILL_MIN_TOKENS = EnvInt(0)
+    # Quantize W6A8 activations MX-style (e4m3 payload, UE8M0 scale per
+    # 1x32) so both operands' scales ride the mma's block-scale slot and a
+    # single wide BK=512 dot replaces the per-128 flush (1.66x decode gemm1
+    # on SM120).  Power-of-two scales cost up to ~1 bit of payload range vs
+    # the FP32 1x128 scales; off keeps today's numerics bit-exactly.
+    SGLANG_SM12X_MXFP6_USE_MXFP8_ACT = EnvBool(False)
     # Comma-separated MoE layer ids to load as MXFP6-e2m3 (weight-only) under
     # --moe-runner-backend sm12x_nvfp4_bf16, replacing the packed NVFP4 path
     # for those layers.  Requires SGLANG_SM12X_MXFP6_BF16_SRC.
