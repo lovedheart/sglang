@@ -273,6 +273,7 @@ def _run_sm12x_mxfp6(hidden, topk_ids, topk_weights, quant_info):
         quant_info.mxfp6_w2,
         inter=inter,
         prefill=prefill,
+        mxfp8_act=envs.SGLANG_SM12X_MXFP6_USE_MXFP8_ACT.get(),
     )
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 

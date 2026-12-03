@@ -276,6 +276,37 @@ def act_quant_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, s
 
 
+@triton.jit
+def _act_quant_mxfp8_kernel(
+    X, Q, S, K: tl.constexpr, GB: tl.constexpr, NG: tl.constexpr
+):
+    # GB payload columns per CTA holding NG 1x32 scale groups; 32-wide CTAs
+    # quadruple the launch grid at prefill sizes for no benefit.
+    row = tl.program_id(0)
+    kb = tl.program_id(1)
+    off = row.to(tl.int64) * K + kb * GB + tl.arange(0, GB)
+    x = tl.load(X + off).to(tl.float32)
+    xg = tl.reshape(x, (NG, 32))
+    amax = tl.maximum(tl.max(tl.abs(xg), 1), 1e-30)
+    e = tl.clamp(tl.ceil(tl.log2(amax / 448.0)), -127.0, 127.0)
+    tl.store(S + row * (K // 32) + kb * NG + tl.arange(0, NG), (e + 127.0).to(tl.uint8))
+    tl.store(
+        Q + off, tl.reshape(xg / tl.exp2(e)[:, None], (GB,)).to(Q.dtype.element_ty)
+    )
+
+
+def act_quant_mxfp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """OCP MX recipe: e4m3 payload + UE8M0 (power-of-two) scale per 1x32.
+    The scale byte rides tl.dot_scaled's lhs block-scale slot, so the GEMM
+    needs no manual FP32 flush and BK can widen to the load pipeline."""
+    r, k = x.shape
+    assert k % 128 == 0, "k must be a multiple of the 4-group CTA width"
+    q = torch.empty((r, k), dtype=torch.float8_e4m3fn, device=x.device)
+    s = torch.empty((r, k // 32), dtype=torch.uint8, device=x.device)
+    _act_quant_mxfp8_kernel[(r, k // 128)](x, q, s, K=k, GB=128, NG=4)
+    return q, s
+
+
 # ===== Grouped GEMM kernels =====
 # Grid is fixed at max_blocks * cdiv(N, BN); blocks at or past
 # num_tokens_post_padded exit on the device counter.
@@ -366,8 +397,8 @@ def _w6a16_body(
 @triton.jit
 def _w6a8_body(
     AQ,
-    AS,
-    ONES,  # u8 (127 == 2^0) lhs scale so tl.dot_scaled takes the HW path
+    AS,  # FP32 act scales per 1x128 (legacy arm; unused when MX8)
+    A_SC,  # u8 act UE8M0 scales per 1x32; all-127 == identity on legacy
     P0,
     P1,
     P2,
@@ -387,6 +418,7 @@ def _w6a8_body(
     BN: tl.constexpr,
     BK: tl.constexpr,
     AK_DIV: tl.constexpr,
+    MX8: tl.constexpr,
 ):
     pid = tl.program_id(0)
     num_pid_n = tl.cdiv(N, BN)
@@ -411,11 +443,13 @@ def _w6a8_body(
     p2p = P2 + b_row + qc
     sk = tl.arange(0, BK // 32)[None, :]
     ws_ptrs = WS + (eid * N + offs_n[:, None]) * NG + sk
-    ones_ptrs = ONES + arow[:, None] * (K // 32) + sk
+    asc_ptrs = A_SC + arow[:, None] * (K // 32) + sk
     acc = tl.zeros((BM, BN), dtype=tl.float32)
     # Weight UE8M0 scales ride the mma.sync kind::mxf8f6f4.block_scale operand
-    # (SM120 hardware, free); only the FP32 act scale needs a manual flush,
-    # once per 1x128 chunk instead of per 32-K segment.
+    # (SM120 hardware, free).  Legacy arm: A_SC is all-127 identity and the
+    # FP32 act scale flushes once per 1x128 chunk.  MX8 arm: A_SC carries the
+    # UE8M0 act scales per 1x32 in the same HW slot, so no flush is needed
+    # and BK only widens the load pipeline.
     for k0 in range(0, K, BK):
         w3 = (
             tl.load(p0p).to(tl.uint32)
@@ -432,10 +466,13 @@ def _w6a8_body(
         b8 = tl.load(TABLE8 + (codes & 63))
         a = tl.load(a_ptrs, mask=valid[:, None], other=0.0)
         part = tl.dot_scaled(
-            a, tl.load(ones_ptrs), "e4m3", b8.T, tl.load(ws_ptrs), "e4m3"
+            a, tl.load(asc_ptrs + k0 // 32), "e4m3", b8.T, tl.load(ws_ptrs), "e4m3"
         )
-        asc = tl.load(as_ptrs + k0 // 128)
-        acc += part * asc[:, None]
+        if MX8:
+            acc += part
+        else:
+            asc = tl.load(as_ptrs + k0 // 128)
+            acc += part * asc[:, None]
         a_ptrs += BK
         p0p += BK // 4
         p1p += BK // 4
@@ -453,6 +490,11 @@ CFG_W6A8 = (64, 64, 128, 4, 2)  # BM, BN, BK, warps, stages (sweep winner)
 # with less padding (1.12-1.18x at T=1..4 on real Qwen3.8 L47 weights; the
 # large tiles only win from ~48 tokens up where they amortize better).
 CFG_W6A8_DECODE = (32, 32, 128, 4, 2)
+# MX8 act arm (UE8M0 act scales in the HW slot, no flush): BK is free up to
+# the smem budget, so gemm1 runs BK=512 decode / BK=256 prefill (the legacy
+# BK=128 pays 4 flush-FMAs per chunk at 47.6% DRAM; BK=512 hits 77.6%).
+CFG_W6A8_MX8 = (64, 64, 256, 4, 2)
+CFG_W6A8_MX8_DECODE = (32, 32, 512, 4, 2)
 
 
 def _ones_scale(rows: int, k: int, device: torch.device) -> torch.Tensor:
@@ -473,32 +515,52 @@ def run_moe_mxfp6(
     w2: tuple[list[torch.Tensor], torch.Tensor],  # (planes, scales) for [E*H, I]
     inter: int,
     prefill: bool = False,
+    mxfp8_act: bool = False,
     cfg1=None,
     cfg2=None,
 ) -> torch.Tensor:
     """Grouped MXFP6 MoE: gemm1 -> swiglu -> gemm2 -> weighted topk sum.
 
     ``prefill=False`` runs W6A16 (BF16 activations); ``True`` runs W6A8
-    (FP8-e4m3 activations with 1x128 FP32 scales)."""
+    (FP8-e4m3 activations).  ``mxfp8_act=True`` selects the MX activation
+    recipe (UE8M0 1x32 scales in the MMA slot, wide BK); ``False`` keeps the
+    legacy FP32 1x128 flush."""
     t, h = x.shape
     topk = topk_ids.shape[1]
     dev = x.device
     if cfg1 is None:
-        cfg1 = CFG_W6A16
         if prefill:
-            cfg1 = CFG_W6A8_DECODE if t <= 32 else CFG_W6A8
-    cfg2 = cfg2 or cfg1
+            if mxfp8_act:
+                cfg1 = CFG_W6A8_MX8_DECODE if t <= 32 else CFG_W6A8_MX8
+            else:
+                cfg1 = CFG_W6A8_DECODE if t <= 32 else CFG_W6A8
+        else:
+            cfg1 = CFG_W6A16
+    if cfg2 is None:
+        # gemm2 has K=inter=640, so BK must stay at 128 even on the MX8 arm.
+        cfg2 = (CFG_W6A8_DECODE if t <= 32 else CFG_W6A8) if prefill else cfg1
+    assert h % cfg1[2] == 0 and inter % cfg2[2] == 0, "BK must divide the gemm K"
+    if prefill and not mxfp8_act:
+        # The legacy flush applies one FP32 scale per flush, so BK may not
+        # exceed the 1x128 scale group.
+        assert cfg1[2] <= 128 and cfg2[2] <= 128, "legacy arm is capped at BK=128"
     bm = max(cfg1[0], cfg2[0])
     num_experts = w13[1].shape[0] // (2 * inter)
     tok, exp, npp, max_blocks = moe_align(topk_ids, num_experts, bm)
     slots = t * topk
     y13 = torch.empty((slots, 2 * inter), dtype=torch.bfloat16, device=dev)
     if prefill:
-        xq, xs = act_quant_fp8(x)
+        if mxfp8_act:
+            xq, x8 = act_quant_mxfp8(x)
+            xs = x8  # AS is compile-time dead when MX8
+            x_asc = x8
+        else:
+            xq, xs = act_quant_fp8(x)
+            x_asc = _ones_scale(xq.shape[0], h, dev)
         _w6a8_body[(max_blocks * triton.cdiv(2 * inter, cfg1[1]),)](
             xq,
             xs,
-            _ones_scale(xq.shape[0], h, dev),
+            x_asc,
             *w13[0],
             w13[1],
             _table(dev, "f8"),
@@ -516,16 +578,23 @@ def run_moe_mxfp6(
             BN=cfg1[1],
             BK=cfg1[2],
             AK_DIV=topk,
+            MX8=mxfp8_act,
             num_warps=cfg1[3],
             num_stages=cfg1[4],
         )
         a2 = _swiglu(y13, inter).to(torch.bfloat16)
-        a2q, a2s = act_quant_fp8(a2)
+        if mxfp8_act:
+            a2q, a28 = act_quant_mxfp8(a2)
+            a2s = a28
+            a2_asc = a28
+        else:
+            a2q, a2s = act_quant_fp8(a2)
+            a2_asc = _ones_scale(a2q.shape[0], inter, dev)
         y2 = torch.empty((slots, h), dtype=torch.bfloat16, device=dev)
         _w6a8_body[(max_blocks * triton.cdiv(h, cfg2[1]),)](
             a2q,
             a2s,
-            _ones_scale(a2q.shape[0], inter, dev),
+            a2_asc,
             *w2[0],
             w2[1],
             _table(dev, "f8"),
@@ -543,6 +612,7 @@ def run_moe_mxfp6(
             BN=cfg2[1],
             BK=cfg2[2],
             AK_DIV=1,
+            MX8=mxfp8_act,
             num_warps=cfg2[3],
             num_stages=cfg2[4],
         )
