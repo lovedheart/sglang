@@ -12,12 +12,15 @@ register_xpu_ci(est_time=20, suite="extra-test-1-gpu-xpu")
 register_cpu_ci(est_time=10, suite="base-a-test-cpu")
 
 import unittest
+from unittest import mock
 
 import torch
 
 try:
+    from sglang.kernels.ops.mamba import mamba_state_scatter_triton
     from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
         _conv_multi_eligible,
+        _prepare_src_rows,
         _require_entry_contiguous_dst,
         fused_conv_window_scatter_multi,
         fused_conv_window_scatter_with_mask,
@@ -27,6 +30,8 @@ try:
 
     _FUSED_IMPORT_ERROR = None
 except Exception as e:  # pragma: no cover
+    mamba_state_scatter_triton = None
+    _prepare_src_rows = None
     _require_entry_contiguous_dst = None
     fused_conv_window_scatter_multi = None
     fused_conv_window_scatter_with_mask = None
@@ -253,6 +258,74 @@ class TestMambaStateScatterCorrectness(unittest.TestCase):
 
         torch.testing.assert_close(ssm_fused, ssm_ref)
         torch.testing.assert_close(conv_fused, conv_ref)
+
+
+class TestPrepareSrcRowsCache(unittest.TestCase):
+    """Memoization contract of _prepare_src_rows: the implicit rows are a pure
+    function of (length, device), so repeated scatters share one tensor. A key
+    that drops the length would silently scatter every batch with the first
+    batch's rows, which single-shape parity tests cannot see."""
+
+    def setUp(self):
+        if _prepare_src_rows is None:
+            self.skipTest(f"import failed: {_FUSED_IMPORT_ERROR}")
+        self._saved_cache = dict(mamba_state_scatter_triton._SRC_ROWS_CACHE)
+
+    def tearDown(self):
+        if mamba_state_scatter_triton is not None:
+            cache = mamba_state_scatter_triton._SRC_ROWS_CACHE
+            cache.clear()
+            cache.update(self._saved_cache)
+
+    def test_rows_cached_per_length_without_storing_explicit_src(self):
+        steps_a = torch.zeros(5, dtype=torch.int32)
+        steps_b = torch.zeros(7, dtype=torch.int32)
+
+        rows_a1 = _prepare_src_rows(None, steps_a)
+        rows_a2 = _prepare_src_rows(None, steps_a)
+        self.assertIs(rows_a1, rows_a2)
+        torch.testing.assert_close(
+            rows_a1, torch.arange(5, dtype=torch.int32), rtol=0, atol=0
+        )
+
+        # Length is part of the key: a different row count gets its own rows.
+        rows_b = _prepare_src_rows(None, steps_b)
+        self.assertIsNot(rows_a1, rows_b)
+        torch.testing.assert_close(
+            rows_b, torch.arange(7, dtype=torch.int32), rtol=0, atol=0
+        )
+
+        # An explicit src is the caller's tensor: it is never cached, so a
+        # later implicit call cannot observe (or share) caller mutations.
+        explicit = torch.arange(5, dtype=torch.int32)
+        self.assertIs(_prepare_src_rows(explicit, steps_a), explicit)
+        self.assertIsNot(_prepare_src_rows(None, steps_a), explicit)
+
+    def test_rows_are_never_evicted_so_captured_pointers_stay_valid(self):
+        """A post-verify commit CUDA graph bakes the rows pointer at capture;
+        evicting the entry would drop the last reference and let the allocator
+        recycle the block under the replayed graph, silently corrupting the
+        mamba state commit."""
+        steps = torch.zeros(3, dtype=torch.int32)
+        rows = _prepare_src_rows(None, steps)
+        for n in range(200):  # past any bound a capped cache would use
+            _prepare_src_rows(None, torch.zeros(n + 1000, dtype=torch.int32))
+        self.assertIs(_prepare_src_rows(None, steps), rows)
+
+    def test_cache_miss_under_graph_capture_raises_but_hits_serve(self):
+        """A fresh arange's fill is recorded in a graph, not executed eagerly,
+        so a capture-time miss would commit off uninitialized rows and must
+        raise; a warmed entry's pointer is capture-safe to bake."""
+        warm = _prepare_src_rows(None, torch.zeros(11, dtype=torch.int32))
+        with (
+            mock.patch("torch.cuda.is_available", return_value=True),
+            mock.patch("torch.cuda.is_current_stream_capturing", return_value=True),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "under CUDA graph capture"):
+                _prepare_src_rows(None, torch.zeros(12, dtype=torch.int32))
+            self.assertIs(
+                _prepare_src_rows(None, torch.zeros(11, dtype=torch.int32)), warm
+            )
 
 
 def _make_envelope_views(device="cpu"):
