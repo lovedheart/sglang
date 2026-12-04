@@ -299,9 +299,33 @@ def _fused_mamba_state_scatter_with_mask_kernel(
     tl.store(dst_ptr + dst_offset + offsets, data, mask=mask)
 
 
+# torch.arange refills identical values on every scatter call, and both
+# wrappers pass the rows straight into a read-only kernel argument, so rows
+# are cached per (length, device). Entries are never dropped: a post-verify
+# commit CUDA graph (speculative/eagle_post_verify_graphs.py) can bake the
+# rows pointer at capture, and dropping the last reference would let the
+# allocator recycle the block under the replayed graph. Keys are request
+# counts x devices and values 4 B per request, so the cache stays negligible.
+# Callers must not mutate the result. A miss while a stream is capturing also
+# raises: the arange fill would be recorded, not executed, so the captured
+# commit would read uninitialized rows until replay (batch shapes are warmed
+# eagerly before capture; see _split_scratch in ops/speculative/reject_sampling.py).
+_SRC_ROWS_CACHE: dict[tuple[int, torch.device], torch.Tensor] = {}
+
+
 def _prepare_src_rows(src: torch.Tensor | None, steps: torch.Tensor) -> torch.Tensor:
     if src is None:
-        src = torch.arange(steps.shape[0], dtype=torch.int32, device=steps.device)
+        key = (steps.shape[0], steps.device)
+        src = _SRC_ROWS_CACHE.get(key)
+        if src is None:
+            if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    f"mamba scatter: no cached src rows for {key[0]} requests "
+                    "under CUDA graph capture; the commit path must be warmed "
+                    "eagerly for this batch shape before capture."
+                )
+            src = torch.arange(steps.shape[0], dtype=torch.int32, device=steps.device)
+            _SRC_ROWS_CACHE[key] = src
     if src.ndim != 1 or src.shape != steps.shape:
         raise ValueError(
             f"source indices length mismatch: {src.shape=} vs {steps.shape=}"
