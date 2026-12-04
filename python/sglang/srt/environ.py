@@ -1016,10 +1016,6 @@ class Envs:
     # Kill-switch for the shared-index (IndexShare) swap-in prefetch
     # (auto-enabled for GLM-5.2-style DSA); set True to A/B synchronous swap-in.
     SGLANG_DISABLE_HISPARSE_PREFETCH = EnvBool(False)
-    # Fork-local escape hatch: skip the whole-request multimodal content salt in
-    # bind_multimodal_cache_namespace so text prefixes stay shared across media
-    # changes (single-tenant trust, matches pre-#47120 radix behaviour).
-    SGLANG_DISABLE_MM_CACHE_NAMESPACE = EnvBool(False)
     SGLANG_OPT_UNIFIED_CACHE_FREE_OUT_OF_WINDOW_SLOTS = EnvBool(True)
     # Decode batches between SWA out-of-window evictions.
     SGLANG_SWA_EVICTION_INTERVAL = EnvInt(128)
@@ -3231,6 +3227,11 @@ class _DeprecatedEnv:
 # descriptor, use EnvBoolWithAlias / EnvIntWithAlias instead. Once the
 # deprecation period ends, move the entry to REMOVED_ENVS.
 _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
+    "SGLANG_DISABLE_MM_CACHE_NAMESPACE": _DeprecatedEnv(
+        note="per-span media identities (#54385) now keep text and earlier-image "
+        "KV reusable across appended images by default; unset it — it has no "
+        "effect."
+    ),
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."
