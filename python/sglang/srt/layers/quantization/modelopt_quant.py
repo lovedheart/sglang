@@ -2641,6 +2641,14 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         quant_config: NVFP4 Quant Config
     """
 
+    # Set by the get_quant_method factories when this layer takes the sm12x
+    # MXFP6 arm: ``mxfp6_baked_layer_id`` for a layer whose experts the
+    # served checkpoint bakes as MXFP6 sidecar tensors, ``mxfp6_env_layer_id``
+    # for a layer listed in SGLANG_SM12X_MXFP6_LAYERS that is requantized
+    # from SGLANG_SM12X_MXFP6_BF16_SRC.
+    mxfp6_baked_layer_id: int | None = None
+    mxfp6_env_layer_id: int | None = None
+
     def __init__(self, quant_config: ModelOptFp4Config):
         self.quant_config = quant_config
         moe_runner_backend = get_moe_runner_backend()
@@ -2797,6 +2805,33 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        if (
+            self.mxfp6_baked_layer_id is not None
+            and not self._moe_runner_backend.is_sm12x_nvfp4_bf16()
+        ):
+            raise ValueError(
+                f"MXFP6-baked MoE layer (id {self.mxfp6_baked_layer_id}) is "
+                f"served on {self._moe_runner_backend.value}; its sidecar "
+                "experts need --moe-runner-backend sm12x_nvfp4_bf16."
+            )
+        mxfp6 = self._takes_sm12x_mxfp6()
+        if mxfp6 and get_moe_a2a_backend().is_megamoe():
+            mxfp6_id = (
+                self.mxfp6_baked_layer_id
+                if self.mxfp6_baked_layer_id is not None
+                else self.mxfp6_env_layer_id
+            )
+            raise ValueError(
+                f"MXFP6 MoE layer (id {mxfp6_id}) cannot run under the "
+                "megamoe a2a backend: its weight prep consumes the packed "
+                "NVFP4 payload the MXFP6 arm never allocates."
+            )
+        if self.mxfp6_env_layer_id is not None and not mxfp6:
+            logger.warning_once(
+                "SGLANG_SM12X_MXFP6_LAYERS lists a layer served on a non-"
+                "sm12x_nvfp4_bf16 runner; the MXFP6 requantization arm is "
+                "skipped and the layer stays on packed NVFP4."
+            )
         if self.enable_flashinfer_trtllm_moe:
             alignment = (
                 64
@@ -2832,10 +2867,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         weight_loader = self.prepare_weight_loader(
             layer, extra_weight_attrs.get("weight_loader")
         )
-        if getattr(self, "mxfp6_baked_layer_id", None) is not None:
-            # This layer's experts are baked as MXFP6 sidecar tensors in the
-            # checkpoint; the NVFP4 payload is never loaded from it (see
-            # _attach_baked_sm12x_mxfp6), so drop the checkpoint writes.
+        if mxfp6:
+            # This layer runs the MXFP6 arm: its experts come from the
+            # checkpoint's baked sidecar tensors or are requantized from
+            # SGLANG_SM12X_MXFP6_BF16_SRC (see _maybe_attach_sm12x_mxfp6).
+            # The packed NVFP4 payload is never consumed, so drop the
+            # checkpoint writes and (below) allocate it zero-sized.
             def weight_loader(*args, **kwargs):
                 return None
 
@@ -2848,15 +2885,30 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             weight_loader = make_nvfp4_megamoe_weight_loader(layer, weight_loader)
         # GEMM 1
         num_shards = 2 if layer.moe_runner_config.is_gated else 1
+        w13_shape = (
+            layer.num_local_experts,
+            num_shards * intermediate_size_per_partition,
+            # 2 fp4 items are packed in the input dimension
+            hidden_size // 2,
+        )
+        w2_shape = (
+            layer.num_local_experts,
+            hidden_size,
+            # 2 fp4 items are packed in the input dimension
+            intermediate_size_per_partition // 2,
+        )
+        if mxfp6:
+            # The payload shapes the MXFP6 tensors stand in for; the params
+            # themselves are allocated zero-sized by ``_payload_data``.
+            layer._sm12x_mxfp6_shapes = (w13_shape, w2_shape)
+
+        def _payload_data(shape, dtype):
+            # The MXFP6 arm replaces these experts; never allocate the
+            # NVFP4 payload it discards post-load.
+            return torch.empty(0 if mxfp6 else shape, dtype=dtype)
 
         w13_weight = ModelWeightParameter(
-            data=torch.empty(
-                layer.num_local_experts,
-                num_shards * intermediate_size_per_partition,
-                # 2 fp4 items are packed in the input dimension
-                hidden_size // 2,
-                dtype=weight_dtype,
-            ),
+            data=_payload_data(w13_shape, weight_dtype),
             input_dim=1,
             output_dim=2,
             weight_loader=weight_loader,
@@ -2865,13 +2917,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         # GEMM 2
         w2_weight = ModelWeightParameter(
-            data=torch.empty(
-                layer.num_local_experts,
-                hidden_size,
-                # 2 fp4 items are packed in the input dimension
-                intermediate_size_per_partition // 2,
-                dtype=weight_dtype,
-            ),
+            data=_payload_data(w2_shape, weight_dtype),
             input_dim=1,
             output_dim=2,
             weight_loader=weight_loader,
@@ -2879,11 +2925,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_weight", w2_weight)
 
         w13_weight_scale = ModelWeightParameter(
-            data=torch.empty(
-                layer.num_local_experts,
-                num_shards * intermediate_size_per_partition,
-                hidden_size // self.quant_config.group_size,
-                dtype=weight_scale_dtype,
+            data=_payload_data(
+                (
+                    layer.num_local_experts,
+                    num_shards * intermediate_size_per_partition,
+                    hidden_size // self.quant_config.group_size,
+                ),
+                weight_scale_dtype,
             ),
             input_dim=1,
             output_dim=2,
@@ -2894,7 +2942,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         # Weight prep binds the swizzled scales for every backend that reads
         # them; only an offloader, which registers them by name, needs them now.
         skip_swizzled_blockscales = (
-            isinstance(get_offloader(), NoopOffloader)
+            mxfp6
+            or isinstance(get_offloader(), NoopOffloader)
             or self.enable_flashinfer_trtllm_moe
             or moe_runner_backend.is_flashinfer_megamoe()
             or moe_runner_backend.is_flashinfer_cutedsl()
@@ -2909,11 +2958,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             )
 
         w2_weight_scale = ModelWeightParameter(
-            data=torch.empty(
-                layer.num_local_experts,
-                hidden_size,
-                intermediate_size_per_partition // self.quant_config.group_size,
-                dtype=weight_scale_dtype,
+            data=_payload_data(
+                (
+                    layer.num_local_experts,
+                    hidden_size,
+                    intermediate_size_per_partition // self.quant_config.group_size,
+                ),
+                weight_scale_dtype,
             ),
             input_dim=1,
             output_dim=2,
@@ -2934,13 +2985,19 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             else (layer.num_local_experts,)
         )
         w13_weight_scale_2 = PerTensorScaleParameter(
-            data=torch.empty(w13_weight_scale_shape, dtype=torch.float32),
+            # MXFP6 never reads these globals; keep deterministic zeros
+            # rather than uninitialized memory it would silently consume.
+            data=torch.zeros(w13_weight_scale_shape, dtype=torch.float32)
+            if mxfp6
+            else torch.empty(w13_weight_scale_shape, dtype=torch.float32),
             weight_loader=weight_loader,
         )
         layer.register_parameter("w13_weight_scale_2", w13_weight_scale_2)
 
         w2_weight_scale_2 = PerTensorScaleParameter(
-            data=torch.empty(layer.num_local_experts, dtype=torch.float32),
+            data=torch.zeros(layer.num_local_experts, dtype=torch.float32)
+            if mxfp6
+            else torch.empty(layer.num_local_experts, dtype=torch.float32),
             weight_loader=weight_loader,
         )
         layer.register_parameter("w2_weight_scale_2", w2_weight_scale_2)
@@ -2982,20 +3039,19 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         w2_input_scale._sglang_require_global_experts = True
         layer.register_parameter("w2_input_scale", w2_input_scale)
 
-        if getattr(self, "mxfp6_baked_layer_id", None) is not None:
-            # Keep the logical shapes as the sidecar's shape witness, but do
-            # not hold the NVFP4 payload/scales the MXFP6 arm replaces.
-            layer._sm12x_mxfp6_shapes = (
-                tuple(layer.w13_weight.shape),
-                tuple(layer.w2_weight.shape),
-            )
-            for name in (
-                "w13_weight",
-                "w2_weight",
-                "w13_weight_scale",
-                "w2_weight_scale",
-            ):
-                getattr(layer, name).data = getattr(layer, name).data.new_empty(0)
+    def _takes_sm12x_mxfp6(self) -> bool:
+        """Whether this layer's experts run the sm12x runner's MXFP6 arm, so
+        its packed NVFP4 payload must never be allocated or loaded."""
+        return self._moe_runner_backend.is_sm12x_nvfp4_bf16() and (
+            self.mxfp6_baked_layer_id is not None or self.mxfp6_env_layer_id is not None
+        )
+
+    def _mxfp6_packed_shape(self, layer: torch.nn.Module, which: int):
+        """The ``(E, rows, cols_packed)`` shape the MXFP6 tensors stand in
+        for; ``which``: 0 = w13, 1 = w2. ``create_weights`` allocated those
+        params zero-sized for this arm, so only the witness it saved has the
+        shapes."""
+        return layer._sm12x_mxfp6_shapes[which]
 
     def _build_mega_moe_weights(self, layer: torch.nn.Module) -> None:
         assert not self.use_flashinfer_trtllm_weight_layout, (
@@ -3118,11 +3174,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         base = f"layers.{layer_id}.mlp.experts."
 
         def _w_shape(which: int):
-            saved = getattr(layer, "_sm12x_mxfp6_shapes", None)
-            if saved is not None:
-                return saved[which]
-            t = layer.w13_weight if which == 0 else layer.w2_weight
-            return tuple(t.shape)
+            return self._mxfp6_packed_shape(layer, which)
 
         def _load(suffix: str):
             key = next((k for k in weight_map if k.endswith(base + suffix)), None)
@@ -3170,12 +3222,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             "down_proj",
             *(lambda s: (s[0] * s[1], s[2] * 2))(_w_shape(1)),
         )
-        # this layer never runs the packed NVFP4 path; free its payload (a
-        # baked layer's payload was never allocated in the first place)
-        if layer.w13_weight.numel():
-            layer.w13_weight.data = layer.w13_weight.data.new_empty(0)
-        if layer.w2_weight.numel():
-            layer.w2_weight.data = layer.w2_weight.data.new_empty(0)
+        # create_weights dropped this layer's NVFP4 payload writes; nothing
+        # to free here beyond the empty placeholders.
         nbytes = sum(
             t.numel() for w in (layer.mxfp6_w13, layer.mxfp6_w2) for t in (*w[0], w[1])
         )
@@ -3195,10 +3243,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         method by module prefix in ``get_quant_method``, so draft (mtp.*)
         layers never take them. The sm12x_nvfp4_bf16 runner then takes its
         MXFP6 arm for this layer."""
-        baked_id = getattr(self, "mxfp6_baked_layer_id", None)
+        baked_id = self.mxfp6_baked_layer_id
         if baked_id is not None:
             return self._attach_baked_sm12x_mxfp6(layer, baked_id)
-        env_id = getattr(self, "mxfp6_env_layer_id", None)
+        env_id = self.mxfp6_env_layer_id
         if env_id is None:
             return False
         src = envs.SGLANG_SM12X_MXFP6_BF16_SRC.get()
@@ -3230,7 +3278,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 framework="pt",
                 device="cuda",
             ) as f:
-                for e in range(layer.w13_weight.shape[0]):
+                for e in range(self._mxfp6_packed_shape(layer, 0)[0]):
                     w = f.get_slice(key)[e].to(torch.float32)
                     assert w.shape == (rows, cols)
                     p, s = quantize_mxfp6(w)
@@ -3241,15 +3289,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 torch.cat(scales, 0),
             )
 
-        layer.mxfp6_w13 = _quant(
-            "gate_up_proj", layer.w13_weight.shape[1], layer.w13_weight.shape[2] * 2
-        )
-        layer.mxfp6_w2 = _quant(
-            "down_proj", layer.w2_weight.shape[1], layer.w2_weight.shape[2] * 2
-        )
-        # this layer never runs the packed NVFP4 path; free its payload
-        layer.w13_weight.data = layer.w13_weight.data.new_empty(0)
-        layer.w2_weight.data = layer.w2_weight.data.new_empty(0)
+        # The NVFP4 payload was never loaded for this layer (create_weights
+        # skipped it); the packed shapes come from the witness saved there.
+        w13_shape = self._mxfp6_packed_shape(layer, 0)
+        w2_shape = self._mxfp6_packed_shape(layer, 1)
+        layer.mxfp6_w13 = _quant("gate_up_proj", w13_shape[1], w13_shape[2] * 2)
+        layer.mxfp6_w2 = _quant("down_proj", w2_shape[1], w2_shape[2] * 2)
         nbytes = sum(
             p.numel()
             for p in (
@@ -3327,16 +3372,12 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
-        if (
-            self._implicit_cutlass
-            and layer.moe_runner_config.is_gated
-            and getattr(self, "mxfp6_baked_layer_id", None) is None
-        ):
-            # Baked MXFP6 layers never load NVFP4 global scales, so the
-            # uninitialized w13_weight_scale_2 must not be inspected.
+        if self._implicit_cutlass and layer.moe_runner_config.is_gated:
+            # An MXFP6-baked layer on a non-sm12x runner already raised in
+            # create_weights, and an env-tagged one keeps its loaded scales.
             _check_implicit_cutlass_global_scales(layer.w13_weight_scale_2)
         if (
-            getattr(self, "mxfp6_baked_layer_id", None) is None
+            not self._takes_sm12x_mxfp6()
             and getattr(layer, "inference_moe_w13_interleaved", False)
             and not getattr(layer, "_w13_deinterleaved", False)
         ):
