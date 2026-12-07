@@ -5,7 +5,7 @@
 // of row ids in pinned memory; the engine serves each row from a DRAM page
 // cache or from O_DIRECT preads on the shard fds, writes the raw rows into
 // pinned staging, and the (captured) graph copies them to the device. See
-// qwen4_exp_ple_nvme.py for the CUDA side and qwen4_exp_ple_table.py for
+// qwen4_exp_ple_nvme.py for the CUDA side and layers/ple_host_table.py for
 // segment discovery.
 //
 // ple_lookup_run is a cudaLaunchHostFunc target: it runs on a driver thread
