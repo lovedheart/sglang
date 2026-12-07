@@ -399,7 +399,7 @@ def load_model_with_memory_saver(
             ple_backend = get_exec().offload.ple_offload_backend
             if ple_backend == "safetensors":
                 # The table lives in the checkpoint itself; nothing to create.
-                from sglang.srt.models.qwen4_exp_ple_table import (
+                from sglang.srt.layers.ple_host_table import (
                     check_file_backend_supported,
                 )
 

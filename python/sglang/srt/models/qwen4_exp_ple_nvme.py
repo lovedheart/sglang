@@ -5,7 +5,7 @@ serves PLE table rows straight from the checkpoint's safetensors shards: a
 DRAM page cache first, ``O_DIRECT`` preads behind it, into pinned staging
 the GPU copies back. It is the read side of the xtier-style
 ``cudaLaunchHostFunc`` gather; see ``GraphNvmeLookup`` in
-``qwen4_exp_ple_table.py`` for the CUDA side.
+``layers/ple_host_table.py`` for the CUDA side.
 
 Nothing in this module touches CUDA.
 """

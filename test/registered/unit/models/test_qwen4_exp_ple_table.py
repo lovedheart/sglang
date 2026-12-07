@@ -22,7 +22,7 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.models.qwen4_exp_ple_table import (
+from sglang.srt.layers.ple_host_table import (
     PleFilePrefetcher,
     PleFileRssTrimmer,
     _mapping_rss_bytes,
@@ -532,7 +532,7 @@ class TestPleSafetensorsAllocator(CustomTestCase):
     PREFIX = "model.layers.2.ple.ple_embedding.ngram_embedding"
 
     def _alloc(self, d, shards, rows, row_bytes=120):
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
         )
 
@@ -547,7 +547,7 @@ class TestPleSafetensorsAllocator(CustomTestCase):
         )
 
     def test_maps_checkpoint_shards_with_local_rows(self):
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
         )
 
@@ -570,7 +570,7 @@ class TestPleSafetensorsAllocator(CustomTestCase):
     def test_tp_window_maps_only_overlapping_shards(self):
         # TP rank covering rows [64, 128) touches shard 1 only, and its
         # segment rows restart at 0.
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
         )
 
@@ -594,7 +594,7 @@ class TestPleSafetensorsAllocator(CustomTestCase):
 
         import numpy as np
 
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
         )
 
@@ -630,7 +630,7 @@ class TestPleSafetensorsAllocator(CustomTestCase):
     def test_stored_dtype_mismatch_is_refused(self):
         # bf16 is a supported table dtype, but not against a uint8 checkpoint:
         # reinterpreting the bytes would silently read garbage.
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
         )
 
@@ -678,7 +678,7 @@ class TestPleSafetensorsAllocator(CustomTestCase):
         # gather's own row stream) and leave the touched segment resident.
         import ctypes
 
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             _ranges_rss_bytes,
         )
 
@@ -734,7 +734,7 @@ class TestPleSafetensorsAllocator(CustomTestCase):
 
     def test_fp8_checkpoint_maps_rows(self):
         # fp8 rows are embedding_dim 1-byte elements; scales do not exist.
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
         )
 
@@ -757,7 +757,7 @@ class TestPleSafetensorsAllocator(CustomTestCase):
     def test_indirection_tensors_pad_to_power_of_two(self):
         import torch
 
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
         )
 
@@ -794,7 +794,7 @@ class TestPleSafetensorsGatherOnDevice(CustomTestCase):
         from sglang.srt.models.qwen4_exp import (
             _gather_ple_embedding_from_pinned_kernel,
         )
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
         )
 
@@ -874,7 +874,7 @@ class TestPleSafetensorsGatherOnDevice(CustomTestCase):
         from sglang.srt.models.qwen4_exp import (
             _gather_ple_embedding_from_pinned_kernel,
         )
-        from sglang.srt.models.qwen4_exp_ple_table import (
+        from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
         )
 
