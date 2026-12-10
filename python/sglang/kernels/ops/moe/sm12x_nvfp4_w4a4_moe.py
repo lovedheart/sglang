@@ -47,8 +47,8 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
-import cutlass.utils.hopper_helpers as sm90_utils
 import cutlass.utils.blackwell_helpers as sm120_utils
+import cutlass.utils.hopper_helpers as sm90_utils
 import torch
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import from_dlpack
@@ -1125,9 +1125,7 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
         k_quant_out(mX, mA13, mAq1W, mSf1B, mOut).launch(
             grid=[npz, 1, 1], block=[NTHR, 1, 1], stream=stream
         )
-        k_hist(mIds, mHst).launch(
-            grid=[NB, 1, 1], block=[NTHR, 1, 1], stream=stream
-        )
+        k_hist(mIds, mHst).launch(grid=[NB, 1, 1], block=[NTHR, 1, 1], stream=stream)
         k_scan(mHst, mAux, mWk, mMeta).launch(
             grid=[1, 1, 1], block=[NTR, 1, 1], stream=stream
         )
