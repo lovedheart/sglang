@@ -289,6 +289,18 @@ def _resolve_flash_attn_varlen_func():
     return _resolve_default_flash_attn_varlen_func()
 
 
+# The dtypes whose pool a sparse kernel can address by logical token position.
+# A packed NVFP4 plane holds two FP4 values per byte next to a scale plane, so
+# there is no element per position to index; those configs gather and dequantize.
+_IN_PLACE_PAGED_KV_DTYPES = (
+    torch.bfloat16,
+    torch.float16,
+    torch.float32,
+    torch.float8_e4m3fn,
+    torch.float8_e5m2,
+)
+
+
 def _gather_cp_kv(
     layer, k: torch.Tensor, v: torch.Tensor, forward_batch
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -2233,12 +2245,19 @@ class QwenSparseAttnBackend(AttentionBackend):
         # the launch queue once per QSA layer per extend forward.
         sequence_lens_tensor = forward_batch.seq_lens.to(torch.int32)
         max_seqlen = max(sequence_lens, default=1)
-        if save_kv_cache:
-            # Every selected token, prefix or new, is in the pool now, so read
-            # it in place instead of packing each request's whole context per
-            # layer.
+        kv_layer = pool.layer_router.read(layer.layer_id)
+        # Every selected token, prefix or new, is in the cache now, so an
+        # indexable cache can be read in place instead of packing each request's
+        # whole context per layer. Two configs cannot: a host-offloaded cache may
+        # have the prefix's rows parked in host memory, and a packed NVFP4 cache
+        # has no addressable element per position (triton cannot even bind the
+        # float4_e2m1fn_x2 pointer). Both keep the gather path below.
+        if (
+            save_kv_cache
+            and self._kv_offload is None
+            and kv_layer.key().dtype in _IN_PLACE_PAGED_KV_DTYPES
+        ):
             batch_size = len(sequence_lens)
-            kv_layer = pool.layer_router.read(layer.layer_id)
             if self._kv_shard_pool is not None:
                 slot_table = self._resolve_metadata(forward_batch).kv_shard_slot_table[
                     :batch_size
