@@ -567,10 +567,12 @@ def test_per_expert_w13_sm120_non_interleaved_layout():
     )
     # A plain-SiLU config must not inherit GPT-OSS's OA scalars: the kernel
     # evaluates gate*sigmoid(alpha*gate)*(up+beta) clamped to +-limit, so
-    # beta=1 adds a constant to every up-projection.
-    assert torch.all(layer.swiglu_alpha == 1.0)
-    assert torch.all(layer.swiglu_beta == 0.0)
-    assert torch.all(layer.swiglu_limit == torch.finfo(torch.float32).max)
+    # beta=1 adds a constant to every up-projection. With no clamp limit
+    # configured, the CUTLASS prep leaves the triplet unset -- the kernel's
+    # silu-neutral (1.0, 0.0, unclamped) reading of all-None.
+    assert layer.swiglu_alpha is None
+    assert layer.swiglu_beta is None
+    assert layer.swiglu_limit is None
     assert layer._mxfp4_backend == "flashinfer_cutlass_sm120"
 
 
