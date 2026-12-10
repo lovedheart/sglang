@@ -326,6 +326,8 @@ class TestReplaySSMFoldPleCommit(CustomTestCase):
         mamba_pool = MagicMock()
         mamba_pool.replayssm_spec_fold = True
         mamba_pool.replayssm_is_kda = False
+        mamba_pool.replayssm_is_mamba2 = False
+        mamba_pool.verify_scratch_by_request_unit = False
         mamba_pool.replayssm_cache_base = None
         short_conv = MagicMock()
         short_conv.conv_state = None
