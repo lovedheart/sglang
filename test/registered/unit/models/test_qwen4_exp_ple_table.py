@@ -791,11 +791,11 @@ class TestPleSafetensorsGatherOnDevice(CustomTestCase):
         import triton
         from safetensors import safe_open
 
-        from sglang.srt.models.qwen4_exp import (
-            _gather_ple_embedding_from_pinned_kernel,
-        )
         from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
+        )
+        from sglang.srt.models.qwen4_exp import (
+            _gather_ple_embedding_from_pinned_kernel,
         )
 
         dim = 160
@@ -871,11 +871,11 @@ class TestPleSafetensorsGatherOnDevice(CustomTestCase):
         import triton
         from safetensors import safe_open
 
-        from sglang.srt.models.qwen4_exp import (
-            _gather_ple_embedding_from_pinned_kernel,
-        )
         from sglang.srt.layers.ple_host_table import (
             allocate_ple_safetensors_table,
+        )
+        from sglang.srt.models.qwen4_exp import (
+            _gather_ple_embedding_from_pinned_kernel,
         )
 
         dim = 160
