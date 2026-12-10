@@ -1143,6 +1143,7 @@ def _huge_page_bytes(start: int, length: int) -> Optional[int]:
         return None
     return total
 
+
 def allocate_ple_row_scale_table(rows: int) -> torch.Tensor:
     """The fp6 PLE row scales: a zeroed, exact-size pinned [rows, 1] fp32.
 

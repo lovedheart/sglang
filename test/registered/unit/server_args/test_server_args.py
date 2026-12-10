@@ -2057,7 +2057,6 @@ class TestKV4Compatibility(unittest.TestCase):
         # Qwen3.8-Flash-Next shape: the target resolves triton/trtllm_mha,
         # but the draft reads its own pool through a QSA backend (gather
         # dequant), which has an nvfp4 read path in both phases.
-        from sglang.srt.arg_groups import kv_cache_hook
 
         qsa_hf = SimpleNamespace(
             indexer_n_heads=16,
