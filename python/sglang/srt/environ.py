@@ -522,6 +522,24 @@ class Envs:
     # and finish combine with the apply-only kernel, hiding the gate behind
     # attention. sm_100/sm_120 only; 0 restores the stock combine path.
     SGLANG_HC_DECODE_FUSION = EnvBool(True)
+    # Fuse the GDN chunk state-scan (fwd_h) and the intra-chunk output kernel
+    # (chunk_fwd_o) into one persistent-per-(seq,head) scan that keeps the FP32
+    # state in registers and consumes v_new in-register, so the per-chunk h
+    # buffer and the v_new write+read round-trip (~805 MB per 16k tokens)
+    # disappear. Bit-exact vs the two-kernel reference on Qwen GDN shapes;
+    # inference-only (autograd needs the separate buffers). Off until the
+    # server-side acceptance lands.
+    SGLANG_GDN_FUSED_HO = EnvBool(False)
+    # Fused-tile shape. BV sets the V tile and therefore the grid, (V/BV) x
+    # (N*H): BV=64 gives 96 CTAs at N=1, which beats BV=128's 48 on both
+    # Blackwell parts (one under-filled wave). NW is Triton num_warps and must
+    # cover BV (BV=128 needs 8); NS is num_stages, and 3 needs >100 KiB of smem
+    # per CTA, which does not fit consumer Blackwell at these tiles.
+    SGLANG_GDN_FUSED_HO_BV = EnvInt(64)
+    SGLANG_GDN_FUSED_HO_NW = EnvInt(
+        lambda: 8 if envs.SGLANG_GDN_FUSED_HO_BV.get() >= 128 else 4
+    )
+    SGLANG_GDN_FUSED_HO_NS = EnvInt(2)
     # --ple-offload-backend file: where the sparse, file-backed PLE table lives
     # (deterministic name, reused across restarts), whether prefill-sized
     # gathers hint the page cache first, and an escape hatch for the device
