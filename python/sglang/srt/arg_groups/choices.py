@@ -55,6 +55,7 @@ QUANTIZATION_CHOICES = [
     "moe_wna16",  # custom loading logic for gptq/awq checkpoints (likely untested/unused)
     "w4afp8",
     "mxfp4",  # MOE-only.
+    "mxfp5_w5a8",  # MOE-only. SM12x W5A8 (E2M2 + ue8m0) expert checkpoints.
     "auto-round",
     "auto-round-int8",
     "compressed-tensors",  # for Ktransformers
@@ -213,6 +214,7 @@ MOE_RUNNER_BACKEND_CHOICES = [
     "flashinfer_cutedsl",
     "sm12x_nvfp4_bf16",  # SM120/SM121 NVFP4 W4A16 (BF16 activations) CuTe DSL MoE
     "sm12x_mxfp4",  # SM120/SM121 MXFP4 W4A16 (BF16 activations) CuTe DSL MoE
+    "sm12x_mxfp5",  # SM120/SM121 W5A8 (E2M2 + ue8m0) fused MoE
     "flashinfer_megamoe",
     "flashinfer_prims_ts",
     "cutlass",
