@@ -371,8 +371,15 @@ def _validate_gdn_target_verify_layout(model_runner: ModelRunner) -> None:
 def use_track_state_snapshot(kernel: LinearAttnKernelBase) -> bool:
     """Take prefix-cache checkpoints from the kernel's fp32 snapshot. It costs an fp32
     buffer per tracked request in every GDN layer, so only batch-invariant mode uses it:
-    checkpoints rounded to bf16 change the results after a prefix-cache hit."""
-    return kernel.supports_track_state_snapshot and is_batch_invariant_mode_enabled()
+    checkpoints rounded to bf16 change the results after a prefix-cache hit. The fused
+    h+o path has no per-chunk h buffer at all, so it must snapshot in-kernel."""
+    from sglang.kernels.ops.attention.fla.chunk_fused_h_o import (
+        gdn_fused_ho_enabled,
+    )
+
+    return kernel.supports_track_state_snapshot and (
+        is_batch_invariant_mode_enabled() or gdn_fused_ho_enabled()
+    )
 
 
 class GDNKernelDispatcher:
