@@ -52,6 +52,11 @@ def chunk_gated_delta_rule_fwd(
     output_indices: Optional[torch.Tensor] = None,
     track_state: Optional[torch.Tensor] = None,
     track_chunk_idx: Optional[torch.Tensor] = None,
+    # Explicit inference-only opt-out. forward() decides it from
+    # ctx.needs_input_grad: grad mode is off inside forward, and the cumsum below
+    # rebinds g to a grad-free intermediate, so a later requires_grad scan alone
+    # misses inputs that only autograd still tracks.
+    fused_ho_allowed: bool = True,
 ):
     g = chunk_local_cumsum(
         g, chunk_size=CHUNK_SIZE, cu_seqlens=cu_seqlens, chunk_indices=chunk_indices
@@ -66,6 +71,56 @@ def chunk_gated_delta_rule_fwd(
         cu_seqlens=cu_seqlens,
         chunk_indices=chunk_indices,
     )
+
+    # fused state-scan + chunk output (DeltaFlow-style in-register state):
+    # removes the per-chunk h buffer and v_new round-trip. Returns o (plus the
+    # pool/track epilogues) without the h/v_new buffers autograd would need,
+    # so it is inference-only: fused_ho_allowed (decided by forward() from
+    # ctx.needs_input_grad) plus a requires_grad scan on the tensors still in
+    # hand keep any grad-needing caller on the unfused path — is_grad_enabled()
+    # alone is vacuous inside autograd.Function.forward, and the cumsum above has
+    # already rebound g to a grad-free intermediate. gdn_fused_ho_supported also
+    # keeps it off non-CUDA devices, where the reference path uses vendor kernels.
+    from sglang.kernels.ops.attention.fla.chunk_fused_h_o import (
+        chunk_gated_delta_rule_fwd_h_o,
+        gdn_fused_ho_config,
+        gdn_fused_ho_supported,
+    )
+
+    if (
+        fused_ho_allowed
+        and gdn_fused_ho_supported(q.device)
+        and not any(
+            t is not None and t.requires_grad
+            for t in (q, k, v, g, beta, initial_state, out, track_state)
+        )
+        and initial_state is not None
+        and initial_state_indices is not None
+        and k.shape[-1] <= 256
+    ):
+        bv, nw, ns = gdn_fused_ho_config()
+        o = chunk_gated_delta_rule_fwd_h_o(
+            q=q,
+            k=k,
+            w=w,
+            u=u,
+            g=g,
+            scale=scale,
+            initial_state=initial_state,
+            initial_state_indices=initial_state_indices,
+            cu_seqlens=cu_seqlens,
+            inplace_update=inplace_update,
+            out=out,
+            output_indices=output_indices,
+            track_state=track_state,
+            track_chunk_idx=track_chunk_idx,
+            bv=bv,
+            num_warps=nw,
+            num_stages=ns,
+        )
+        if SUPPRESS_LEVEL < 3:
+            return g, o, A, None, None, None
+        return g, o, A, w, None, None
 
     h, v_new = chunk_gated_delta_rule_fwd_h(
         k=k,
@@ -128,6 +183,11 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         q_orig = q
         k_orig = k
 
+        # Decide the inference-only fused route from the ORIGINAL inputs: grad mode
+        # is off inside forward, and l2norm/cumsum below rebind q/k/g to grad-free
+        # intermediates, so a requires_grad scan further down reads false negatives.
+        fused_ho_allowed = not any(ctx.needs_input_grad)
+
         if use_qk_l2norm_in_kernel:
             q = l2norm_fwd(q)
             k = l2norm_fwd(k)
@@ -155,6 +215,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             output_indices=output_indices,
             track_state=track_state,
             track_chunk_idx=track_chunk_idx,
+            fused_ho_allowed=fused_ho_allowed,
         )
         return o.to(q.dtype), h
 
