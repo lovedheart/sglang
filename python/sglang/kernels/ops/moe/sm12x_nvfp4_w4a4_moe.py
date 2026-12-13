@@ -21,16 +21,16 @@ scale. Nothing is repacked.
 
 All launches run on the caller's stream without host synchronization:
 
-1. route: histogram, scan and scatter of (token, expert) pairs into expert-major
-   order plus the ragged M-tile work list of both grouped GEMMs; the other CTAs
-   A separate launch quantizes ``hidden_states`` to NVFP4 once per token.
-2. GEMM1: grouped NVFP4 x NVFP4 tensor-core GEMM (K = H); for SwiGLU the
+1. A separate launch quantizes ``hidden_states`` to NVFP4 once per token.
+2. route: histogram, scan and scatter of (token, expert) pairs into
+   expert-major order plus the ragged M-tile work list of both grouped GEMMs.
+3. GEMM1: grouped NVFP4 x NVFP4 tensor-core GEMM (K = H); for SwiGLU the
    activation and the NVFP4 quantization of the intermediate are fused into its
    epilogue;
-3. ReLU2 only: activation and NVFP4 quantization of the intermediate;
-4. GEMM2: grouped NVFP4 x NVFP4 GEMM (K = I, N = H) storing each slot's
+4. ReLU2 only: activation and NVFP4 quantization of the intermediate;
+5. GEMM2: grouped NVFP4 x NVFP4 GEMM (K = I, N = H) storing each slot's
    router-weighted FP32 partial row;
-5. combine: each token's TOPK partial rows are summed in fixed k-order and
+6. combine: each token's TOPK partial rows are summed in fixed k-order and
    rounded to BF16 once, so identical inputs give bit-identical outputs.
 
 Activations use 16-element E4M3 block scales, ``s = e4m3(min(amax * g / 6,
