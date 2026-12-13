@@ -12,7 +12,6 @@ import types
 
 import pytest
 import torch
-
 from sglang.srt.layers.moe.moe_runner.sm12x_nvfp4_bf16 import (
     Sm12xNvfp4W4A16MoeQuantInfo,
     fused_experts_none_to_sm12x_nvfp4_bf16,
@@ -154,6 +153,73 @@ def test_sm12x_w4a16_out_of_range_expert():
     ref = _reference(raw, x, ids, wts)
     rel = ((got.float() - ref.float()).norm() / ref.float().norm()).item()
     assert rel < 2e-2
+
+
+def test_sm12x_w4a16_repeat_bit_exactness():
+    """Repeated runs on identical inputs must be bit-identical (greedy serving
+    reproducibility). Regression guard for the unordered-combine defect: when
+    GEMM2 merged expert contributions with fp32 atomic_add, the TOPK experts of
+    a token summed in CTA arrival order and repeated identical calls differed
+    by ~1 fp32 ulp (50/50 runs at this geometry). The fixed-order partial
+    combine must stay: if this test goes red, the combine lost its slot-ordered
+    association again.
+    """
+    torch.manual_seed(4)
+    # Qwen3.8-Flash-Next routed-MoE geometry: E=512, H=2560, I=640, top-10
+    E, H, I, TOPK = 512, 2560, 640, 10
+    q, _ = _make_layer(E, H, I)
+    # T=1 decode (BM == 1 no-route), T=64 first expert-sorted bucket (BM=2),
+    # T=512 taller-tile prefill batch (BM=8)
+    for T in (1, 64, 512):
+        x = torch.randn(T, H, dtype=torch.bfloat16, device=DEV)
+        ids = torch.randint(0, E, (T, TOPK), dtype=torch.int32, device=DEV)
+        wts = torch.rand(T, TOPK, dtype=torch.float32, device=DEV)
+        d = _Dispatch(x, ids, wts)
+        with torch.no_grad():
+            first = fused_experts_none_to_sm12x_nvfp4_bf16(d, q, _Cfg()).hidden_states
+            first = first.clone()
+            distinct = 0
+            worst = 0.0
+            for _ in range(30):
+                out = fused_experts_none_to_sm12x_nvfp4_bf16(d, q, _Cfg()).hidden_states
+                if not torch.equal(out, first):
+                    distinct += 1
+                    worst = max(worst, (out.float() - first.float()).abs().max().item())
+            assert distinct == 0, (
+                f"MoE output is not bit-reproducible at T={T}: "
+                f"{distinct}/30 runs differ, max|diff|={worst:.3e}"
+            )
+
+
+def test_sm12x_w4a16_persistent_path_bit_exactness(monkeypatch):
+    """The persistent (fused single-launch) path must be bit-reproducible too:
+    its combine happens in the last contributor per token and shares the same
+    fixed slot-order sum as k_final. Shapes are unique so the tiled tests in
+    this file keep their own _COMPILED entries."""
+    monkeypatch.setenv("SGLANG_SM12X_W4A16_PERSISTENT", "1")
+    torch.manual_seed(7)
+    E, H, I, TOPK = 8, 256, 128, 2
+    q, raw = _make_layer(E, H, I)
+    for T in (1, 40):  # S = 2..80 routed slots keeps the fused BM == 1 path
+        x = torch.randn(T, H, dtype=torch.bfloat16, device=DEV)
+        ids = torch.randint(0, E, (T, TOPK), dtype=torch.int32, device=DEV)
+        wts = torch.rand(T, TOPK, dtype=torch.float32, device=DEV)
+        d = _Dispatch(x, ids, wts)
+        with torch.no_grad():
+            first = fused_experts_none_to_sm12x_nvfp4_bf16(
+                d, q, _Cfg()
+            ).hidden_states.clone()
+            distinct = sum(
+                not torch.equal(
+                    fused_experts_none_to_sm12x_nvfp4_bf16(d, q, _Cfg()).hidden_states,
+                    first,
+                )
+                for _ in range(20)
+            )
+            assert distinct == 0, f"fused MoE not bit-reproducible at T={T}"
+        ref = _reference(raw, x, ids, wts)
+        rel = ((first.float() - ref.float()).norm() / ref.float().norm()).item()
+        assert rel < 2e-2, f"persistent path rel_err {rel:.2e} too high"
 
 
 def test_sm12x_w4a16_cuda_graph_replay():
