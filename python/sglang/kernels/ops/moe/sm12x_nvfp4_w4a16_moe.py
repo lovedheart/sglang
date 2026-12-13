@@ -557,7 +557,7 @@ def k_gemm2(
     tid, _, _ = cute.arch.thread_idx()
     by, bx, bz = cute.arch.block_idx()
     WATOM = _g2r_atom(cutlass.Uint8, 128)
-    gStok, gBe, gBm0, gBc, gNb, gSslot = _sc_views(gSC, S, BMAX_)
+    _, gBe, gBm0, gBc, gNb, gSslot = _sc_views(gSC, S, BMAX_)
     gSwt = cute.make_tensor((gFS.iterator + (OOF + NOF)).align(4), cute.make_layout(S))
     gPS = cute.make_tensor((gFS.iterator + OOF).align(16), cute.make_layout(1))
     gH2 = gFS
@@ -1698,6 +1698,7 @@ def _persistent_plan(T, H, I, N13, TOPK, S, dev, sf13, sf2):
     if tiles is None:
         return None
     (_, TPR1, TN1, SP1, NST1, NT1), (_, TPR2, TN2, SP2, NST2, NT2) = tiles
+    assert SP1 == 1, "k_fused GEMM1 must stay single-split: h has no zero pass"
     KT1 = TPR1 * KPT * NST1
     KT2 = TPR2 * KPT * NST2
     KTP1 = KT1 + (KT1 // 32) * 8
@@ -1753,6 +1754,9 @@ def _tiled_plan(T, H, I, N13, E, TOPK, S, BM, sf13, sf2):
     noroute = BM == 1
     TPR1, TN1, SP1, NST1, NT13 = _plan(H, N13, nblk, BM, max_split=1)
     TPR2, TN2, SP2, NST2, NT2 = _plan(I, H, nblk, BM)
+    # k_gemm1 has no zero pass for h: a split GEMM1 would atomically accumulate
+    # into stale rows. Exactness of the h scratch relies on this.
+    assert SP1 == 1, "GEMM1 must stay single-split: h has no zero pass"
     KT1 = TPR1 * KPT * NST1
     KT2 = TPR2 * KPT * NST2
     BMAX = min(S, (S + min(E, S) * (BM - 1)) // BM + 1)
@@ -1842,7 +1846,9 @@ def allocate_workspace(
     A workspace must not be used by two launches that can run concurrently.
     It is zero-initialized once: the persistent kernel restores its counters
     to zero on exit, and every FP32 partial it consumes is fully overwritten
-    by the next launch.
+    by the next launch (GEMM1 stays single-split, plan-asserted). The FP32
+    scratch grows as ``S*N13 + S*SP2*H`` floats (~top_k * SP2 times the BF16
+    output); the runner caches one workspace per token bucket.
     """
     N13 = intermediate_size * (2 if is_gated else 1)
     _, _, sizes, _ = _entry(
