@@ -27,7 +27,7 @@ cc = torch.cuda.get_device_capability() if torch.cuda.is_available() else (0, 0)
 if cc not in ((12, 0), (12, 1)):
     pytest.skip("sm12x_nvfp4_w4a4 kernels require SM120/SM121", allow_module_level=True)
 
-DEV = "cuda"
+DEV = torch.device("cuda", torch.cuda.current_device())
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], device=DEV)
 
 
@@ -85,28 +85,18 @@ def _inputs(E, H, TOPK, T, seed, dead_slots=False):
     return x, ids, wts
 
 
-def _run(w13, w13_sf, w2, w2_sf, gs, x, ids, wts, ws=None):
+def _run(w13, w13_sf_sw, w2, w2_sf_sw, gs, x, ids, wts, ws=None):
+    """One W4A4 forward. The output starts poisoned: k_combine must overwrite
+    every element, so a leftover NaN marks an unwritten row immediately."""
     T, H = x.shape
     I = w2.shape[2] * 2
     a13 = torch.full((1,), 16.0, dtype=torch.float32, device=DEV)
     a2 = torch.full((1,), 16.0, dtype=torch.float32, device=DEV)
     if ws is None:
-        ws = allocate_workspace(T, H, I, w13.shape[0], ids.shape[1], True, x.device)
-    out = torch.empty(T, H, dtype=torch.bfloat16, device=DEV)
+        ws = allocate_workspace(T, H, I, w13.shape[0], ids.shape[1], True, DEV)
+    out = torch.full((T, H), float("nan"), dtype=torch.bfloat16, device=DEV)
     run_moe_w4a4(
-        x,
-        ids,
-        wts,
-        w13,
-        swizzle_blockscale(w13_sf),
-        gs,
-        w2,
-        swizzle_blockscale(w2_sf),
-        gs,
-        a13,
-        a2,
-        out,
-        workspace=ws,
+        x, ids, wts, w13, w13_sf_sw, gs, w2, w2_sf_sw, gs, a13, a2, out, workspace=ws
     )
     return out
 
@@ -115,7 +105,9 @@ def test_sm12x_w4a4_matches_dequant_reference():
     E, H, I, TOPK, T = 8, 256, 128, 2, 4
     w13, w13_sf, w2, w2_sf, gs = _make_layer(E, H, I, seed=0)
     x, ids, wts = _inputs(E, H, TOPK, T, seed=1, dead_slots=True)
-    got = _run(w13, w13_sf, w2, w2_sf, gs, x, ids, wts)
+    got = _run(
+        w13, swizzle_blockscale(w13_sf), w2, swizzle_blockscale(w2_sf), gs, x, ids, wts
+    )
     assert torch.equal(got[2], torch.zeros_like(got[2])), "all-dead token not zero"
     ref = _reference(w13, w13_sf, w2, w2_sf, x, ids, wts)
     mask = torch.ones(T, dtype=torch.bool, device=DEV)
@@ -135,14 +127,16 @@ def test_sm12x_w4a4_repeat_bit_exactness():
     prefill token counts."""
     E, H, I, TOPK = 512, 2560, 640, 10
     w13, w13_sf, w2, w2_sf, gs = _make_layer(E, H, I, seed=4)
+    w13_sf, w2_sf = swizzle_blockscale(w13_sf), swizzle_blockscale(w2_sf)
     for T in (1, 64, 512):
         x, ids, wts = _inputs(E, H, TOPK, T, seed=4 + T, dead_slots=True)
+        ws = allocate_workspace(T, H, I, E, TOPK, True, DEV)
         with torch.no_grad():
-            first = _run(w13, w13_sf, w2, w2_sf, gs, x, ids, wts).clone()
+            first = _run(w13, w13_sf, w2, w2_sf, gs, x, ids, wts, ws=ws).clone()
             distinct = 0
             worst = 0.0
             for _ in range(30):
-                out = _run(w13, w13_sf, w2, w2_sf, gs, x, ids, wts)
+                out = _run(w13, w13_sf, w2, w2_sf, gs, x, ids, wts, ws=ws)
                 if not torch.equal(out, first):
                     distinct += 1
                     worst = max(worst, (out.float() - first.float()).abs().max().item())
@@ -173,10 +167,18 @@ def test_sm12x_w4a4_cuda_graph_replay():
             run_moe_w4a4(
                 x, ids, wts, w13, w13s, gs, w2, w2s, gs, a13, a13, out_g, workspace=ws
             )
+        x.copy_(torch.randn_like(x))  # replay must track mutated buffers
+        ids.copy_(torch.randint_like(ids, 0, E))
         g.replay()
         torch.cuda.synchronize()
-        eager = torch.empty_like(out)
+        eager = torch.full_like(out, float("nan"))
         run_moe_w4a4(
             x, ids, wts, w13, w13s, gs, w2, w2s, gs, a13, a13, eager, workspace=ws
         )
     assert torch.equal(out_g, eager), "CUDA-graph replay differs from eager"
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(pytest.main([__file__, "-v", "-s"]))

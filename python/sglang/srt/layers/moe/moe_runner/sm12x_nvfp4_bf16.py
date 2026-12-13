@@ -353,8 +353,8 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
         weights = topk_weights.to(torch.float32)
         x = hidden
 
-    # Out rows past ``t`` (padding slots) are never written: routing slots
-    # with an out-of-range expert id are skipped by the kernel.
+    # Every row up to ``bucket`` is written: slots with an out-of-range expert
+    # id contribute exact zero, so padding rows come out zero.
     out = torch.empty((bucket, h), dtype=torch.bfloat16, device=hidden.device)
     if use_w4a4:
         from sglang.kernels.ops.moe.sm12x_nvfp4_w4a4_moe import (
