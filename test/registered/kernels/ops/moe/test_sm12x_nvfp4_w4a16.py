@@ -5,7 +5,8 @@
 Synthetic weights: verifies kernel arithmetic, fork swizzle_blockscale layout
 compatibility, out-of-range expert routing, bucket padding, CUDA-graph replay
 determinism, repeated-call bit exactness (tiled and persistent paths) and
-batch invariance of the tall-tile path against a dequantized BF16 reference. Also covers
+batch invariance of the tall-tile (BM=8) path against the per-token (BM=1)
+execution of the same kernel. Also covers
 checkpoints that store independent gate/up global scales (the MTP draft
 module does), which the quant method folds onto GEMM2's scale."""
 
@@ -195,8 +196,10 @@ def test_sm12x_w4a16_repeat_bit_exactness():
 
 def test_sm12x_w4a16_batch_invariance_tall_tiles():
     """Batched tall-tile (BM=8) output must match per-token BM=1 output.
-    Guards the multi-row tile paths against deterministic-but-wrong combine
-    (a wrong fixed order still passes the repeat tests above)."""
+    Guards the multi-row expert-grouping and work-list logic of the tiled
+    path; combine ORDER is not exercised here (both arms run the same
+    k_final), only that routing tall tiles to the grouped GEMMs computes
+    the same function as one-token-at-a-time."""
     torch.manual_seed(9)
     E, H, I, TOPK, T = 64, 2560, 640, 10, 200  # S=2000 -> BM=8
     q, _ = _make_layer(E, H, I)
@@ -255,6 +258,14 @@ def test_sm12x_w4a16_persistent_path_bit_exactness(monkeypatch):
                 for _ in range(20)
             )
             assert distinct == 0, f"fused MoE not bit-reproducible at T={T}"
+        # _persistent_plan falls back to tiled silently; prove the fused
+        # kernel actually executed (entry[0] is the persistent flag, and
+        # this shape's cache entry is created only under the env flag).
+        from sglang.kernels.ops.moe import sm12x_nvfp4_w4a16_moe
+
+        assert any(e[0] for e in sm12x_nvfp4_w4a16_moe._COMPILED.values()), (
+            "persistent path fell back to tiled"
+        )
         ref = _reference(raw, x, ids, wts)
         rel = ((first.float() - ref.float()).norm() / ref.float().norm()).item()
         assert rel < 2e-2, f"persistent path rel_err {rel:.2e} too high"
