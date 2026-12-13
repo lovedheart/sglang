@@ -28,6 +28,10 @@ Two execution paths, chosen by the host from the number of routed slots:
   the activation and the router-weighted combine;
 * otherwise: expert routing, GEMM1, activation, GEMM2 and a BF16 finalize as
   separate launches, with GEMM rows tiled per expert.
+
+GEMM2 writes one FP32 partial row per routed slot (and split-K chunk); the
+token's output is the slot-ordered sum fixed in k_final / the fused finalize,
+so identical inputs reproduce bit for bit.
 """
 
 import math
@@ -48,7 +52,7 @@ GMUL = 10  # persistent grid = SM count * GMUL, capped by the tile count
 
 
 def _sc_views(gSC, S, BMAX):
-    # [stok(S)][be(BMAX)][bm0(BMAX)][bc(BMAX)][nb(1)] inside one int32 allocation
+    # [stok(S)][be(BMAX)][bm0(BMAX)][bc(BMAX)][nb(1)][sslot(S)] inside one int32 allocation
     return (
         cute.make_tensor(gSC.iterator, cute.make_layout(S)),
         cute.make_tensor((gSC.iterator + S).align(4), cute.make_layout(BMAX)),
@@ -57,12 +61,14 @@ def _sc_views(gSC, S, BMAX):
             (gSC.iterator + (S + 2 * BMAX)).align(4), cute.make_layout(BMAX)
         ),
         cute.make_tensor((gSC.iterator + (S + 3 * BMAX)).align(4), cute.make_layout(1)),
+        cute.make_tensor(
+            (gSC.iterator + (S + 3 * BMAX + 1)).align(4), cute.make_layout(S)
+        ),
     )
 
 
 # ======================================================================================
 # routing: histogram(topk_ids) -> offsets -> expert-sorted slot list + m-block descriptors.
-# CTA 0 routes; the remaining CTAs zero the fp32 accumulators.
 # ======================================================================================
 @cute.kernel
 def k_route(
@@ -75,20 +81,18 @@ def k_route(
     S: cutlass.Constexpr,
     TOPK: cutlass.Constexpr,
     BM: cutlass.Constexpr,
-    NOF4: cutlass.Constexpr,
-    NH4: cutlass.Constexpr,
     BMAX: cutlass.Constexpr,
     OOF: cutlass.Constexpr,
+    SP2: cutlass.Constexpr,
+    H: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bid, _, _ = cute.arch.block_idx()
     # One int32 and one fp32 scratch allocation carry every routing/staging buffer.
-    gStok, gBe, gBm0, gBc, gNb = _sc_views(gSC, S, BMAX)
+    gStok, gBe, gBm0, gBc, gNb, gSslot = _sc_views(gSC, S, BMAX)
     gSwt = cute.make_tensor(
-        (gFS.iterator + (OOF + NOF4 * 4)).align(4), cute.make_layout(S)
+        (gFS.iterator + (OOF + S * SP2 * H)).align(4), cute.make_layout(S)
     )
-    gHf = gFS
-    gOFf = cute.make_tensor((gFS.iterator + OOF).align(16), cute.make_layout(NOF4 * 4))
 
     if bid == 0:
         smem = utils.SmemAllocator()
@@ -173,22 +177,13 @@ def k_route(
                 e, live = _live_expert(gIds[s], E)
                 p = cute.arch.atomic_add(cnt.iterator + e, cutlass.Int32(1))
                 gStok[p] = s // TOPK
+                # the row's slot id: GEMM2 keys its partial row by it, so the
+                # fixed-order combine never depends on expert-sorted positions
+                gSslot[p] = s
                 wsel = cutlass.Float32(0.0)
                 if live != cutlass.Float32(0.0):
                     wsel = gWts[s]
                 gSwt[p] = wsel
-    else:
-        z = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
-        for q in cutlass.range_constexpr(4):
-            z[q] = cutlass.Float32(0.0)
-        i4 = (bid - 1) * RTPB + tid
-        if i4 < NOF4:
-            cute.zipped_divide(gOFf, (4,))[(None, i4)].store(z.load())
-        if cutlass.const_expr(NH4 > 0):
-            j4 = i4 - NOF4
-            if j4 >= 0:
-                if j4 < NH4:
-                    cute.zipped_divide(gHf, (4,))[(None, j4)].store(z.load())
 
 
 # ======================================================================================
@@ -303,8 +298,6 @@ def k_gemm1(
     gA: cute.Tensor,
     gIds: cute.Tensor,
     BMAX_: cutlass.Constexpr,
-    OOF: cutlass.Constexpr,
-    NOFL: cutlass.Constexpr,
     N13: cutlass.Constexpr,
     K: cutlass.Constexpr,
     CP: cutlass.Constexpr,
@@ -319,21 +312,17 @@ def k_gemm1(
     TOPK: cutlass.Constexpr,
     E: cutlass.Constexpr,
     S: cutlass.Constexpr,
-    GX: cutlass.Constexpr,
-    GY: cutlass.Constexpr,
-    ZN4: cutlass.Constexpr,
     DOTC: cutlass.Constexpr = 0,
 ):
     tid, _, _ = cute.arch.thread_idx()
     by, bx, bz = cute.arch.block_idx()
     WATOM = _g2r_atom(cutlass.Uint8, 128)
-    gStok, gBe, gBm0, gBc, gNb = _sc_views(gSC, S, BMAX_)
+    gStok, gBe, gBm0, gBc, gNb, _ = _sc_views(gSC, S, BMAX_)
     gH = gFS
-    gOFz = cute.make_tensor((gFS.iterator + OOF).align(16), cute.make_layout(NOFL))
 
     # BM == 1 makes the expert sort a no-op: block b is simply routing slot b, so the two
     # GEMMs read topk_ids/topk_weights directly and the routing kernel is not launched at
-    # all.  GEMM1 then also owns the zeroing of the fp32 combine buffer.
+    # all.
     nblocks = cutlass.Int32(S) if cutlass.const_expr(NOROUTE) else gNb[0]
     if by < nblocks:
         TPB = TNR * TPR
@@ -354,17 +343,6 @@ def k_gemm1(
             e = gBe[by]
             m0 = gBm0[by]
             mc = gBc[by]
-        if cutlass.const_expr(ZN4 > 0):
-            NCT = GX * GY * SPLIT
-            ZP = (ZN4 + NCT * TPB - 1) // (NCT * TPB)
-            cid = by + GX * (bx + GY * bz)
-            zc = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
-            for q in cutlass.range_constexpr(4):
-                zc[q] = cutlass.Float32(0.0)
-            for p in cutlass.range_constexpr(ZP):
-                i4 = cid * TPB + tid + p * (NCT * TPB)
-                if i4 < ZN4:
-                    cute.zipped_divide(gOFz, (4,))[(None, i4)].store(zc.load())
         nr = tid // TPR
         kh = tid % TPR
         # rows of a CTA span all four 32-row sub-groups of one 128-row block-scale tile, so
@@ -540,7 +518,8 @@ def k_act(
 
 
 # ======================================================================================
-# GEMM 2 : out[t] += router_weight * (a @ W2[e].T)   (fp32 atomics, split-K capable)
+# GEMM 2 : PS[slot, split, :] = router_weight * (a @ W2[e].T)   (plain stores; the
+# fixed-order sum over a token's slots happens in k_final / the fused finalize)
 # ======================================================================================
 @cute.kernel
 def k_gemm2(
@@ -578,9 +557,9 @@ def k_gemm2(
     tid, _, _ = cute.arch.thread_idx()
     by, bx, bz = cute.arch.block_idx()
     WATOM = _g2r_atom(cutlass.Uint8, 128)
-    gStok, gBe, gBm0, gBc, gNb = _sc_views(gSC, S, BMAX_)
+    gStok, gBe, gBm0, gBc, gNb, gSslot = _sc_views(gSC, S, BMAX_)
     gSwt = cute.make_tensor((gFS.iterator + (OOF + NOF)).align(4), cute.make_layout(S))
-    gOF = cute.make_tensor((gFS.iterator + OOF).align(16), cute.make_layout(NOF))
+    gPS = cute.make_tensor((gFS.iterator + OOF).align(16), cute.make_layout(1))
     gH2 = gFS
 
     nblocks = cutlass.Int32(S) if cutlass.const_expr(NOROUTE) else gNb[0]
@@ -759,39 +738,74 @@ def k_gemm2(
             if n < H:
                 for m in cutlass.range_constexpr(BM):
                     if cutlass.Int32(m) < mc:
-                        # a zero weight (dead slot) is skipped, not multiplied:
-                        # its accumulator may be inf, and inf * 0 is NaN
                         if cutlass.const_expr(NOROUTE):
+                            # a zero weight (dead slot) stores an exact zero, never a
+                            # product: its accumulator may be inf, and inf * 0 is NaN
                             w = cutlass.Float32(0.0)
                             if live != cutlass.Float32(0.0):
                                 w = gWts[by]
-                            if w != cutlass.Float32(0.0):
-                                cute.arch.atomic_add(
-                                    gOF.iterator + ((by // TOPK) * H + n),
-                                    acc[m] * gs * w,
-                                )
+                            srow = by
                         else:
                             w = gSwt[m0 + m]
-                            if w != cutlass.Float32(0.0):
-                                cute.arch.atomic_add(
-                                    gOF.iterator + (gStok[m0 + m] * H + n),
-                                    acc[m] * gs * w,
-                                )
+                            srow = gSslot[m0 + m]
+                        v = cutlass.Float32(0.0)
+                        if w != cutlass.Float32(0.0):
+                            v = acc[m] * gs * w
+                        cute.make_tensor(
+                            (
+                                gPS.iterator
+                                + cutlass.Int64(srow * SPLIT + bz) * cutlass.Int64(H)
+                                + cutlass.Int64(n)
+                            ).align(4),
+                            cute.make_layout(1),
+                        )[0] = v
 
 
+# ======================================================================================
+# finalize: out[t, :] = bf16 of the slot-major sum, k ascending then split chunk
+# ascending, of PS[(t*TOPK+k)*SPLIT + bz, :].  A fixed association makes the token's
+# output bit-reproducible for identical (ids, weights); the sum is NOT order-free.
+# ======================================================================================
 @cute.kernel
 def k_final(
-    gFS: cute.Tensor, gOf: cute.Tensor, NOF4: cutlass.Constexpr, OOF: cutlass.Constexpr
+    gFS: cute.Tensor,
+    gOf: cute.Tensor,
+    NOF4: cutlass.Constexpr,
+    H: cutlass.Constexpr,
+    TOPK: cutlass.Constexpr,
+    SPLIT: cutlass.Constexpr,
+    OOF: cutlass.Constexpr,
 ):
     tid, _, _ = cute.arch.thread_idx()
     bid, _, _ = cute.arch.block_idx()
-    gOFf = cute.make_tensor((gFS.iterator + OOF).align(16), cute.make_layout(NOF4 * 4))
+    gPS = cute.make_tensor((gFS.iterator + OOF).align(16), cute.make_layout(1))
     i4 = bid * RTPB + tid
     if i4 < NOF4:
-        f = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
-        cute.autovec_copy(cute.zipped_divide(gOFf, (4,))[(None, i4)], f)
+        base = i4 * 4
+        t = base // H
+        n = base - t * H
+        fp = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
+        for q in cutlass.range_constexpr(4):
+            fp[q] = cutlass.Float32(0.0)
+        pv = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
+        for k in cutlass.range_constexpr(TOPK):
+            for bz in cutlass.range_constexpr(SPLIT):
+                cute.autovec_copy(
+                    cute.make_tensor(
+                        (
+                            gPS.iterator
+                            + cutlass.Int64((t * TOPK + k) * SPLIT + bz)
+                            * cutlass.Int64(H)
+                            + cutlass.Int64(n)
+                        ).align(16),
+                        cute.make_layout(4),
+                    ),
+                    pv,
+                )
+                for q in cutlass.range_constexpr(4):
+                    fp[q] = fp[q] + pv[q]
         o = cute.make_rmem_tensor(cute.make_layout(4), cutlass.BFloat16)
-        o.store(f.load().to(cutlass.BFloat16))
+        o.store(fp.load().to(cutlass.BFloat16))
         cute.autovec_copy(o, cute.zipped_divide(gOf, (4,))[(None, i4)])
 
 
@@ -917,7 +931,7 @@ def k_fused(
     tcp = gSC.iterator + TCOFF
     dp = sdisp.iterator
     gH = gFS
-    gOF = cute.make_tensor((gFS.iterator + OOF).align(FALGN), cute.make_layout(1))
+    gPS = cute.make_tensor((gFS.iterator + OOF).align(FALGN), cute.make_layout(1))
 
     # ---------------- phase 1 : h[slot, 0:N13] = x[token] @ W13[e].T ------------------
     STEP1 = TPR1 * KPT
@@ -1210,11 +1224,17 @@ def k_fused(
             if live2 != cutlass.Float32(0.0):
                 w2s = gWts[(tok, ksl)]
             if n < H:
+                v2 = cutlass.Float32(0.0)
                 if w2s != cutlass.Float32(0.0):
-                    cute.arch.atomic_add(
-                        gOF.iterator + (tok * cutlass.Int32(H) + n),
-                        acc2[0] * gs2 * w2s,
-                    )
+                    v2 = acc2[0] * gs2 * w2s
+                cute.make_tensor(
+                    (
+                        gPS.iterator
+                        + cutlass.Int64(by * SP2 + bz) * cutlass.Int64(H)
+                        + cutlass.Int64(n)
+                    ).align(4),
+                    cute.make_layout(1),
+                )[0] = v2
         cute.arch.barrier()
         if tid == 0:
             old = cute.arch.atomic_add(
@@ -1223,30 +1243,47 @@ def k_fused(
             cute.arch.atomic_exch(dp + 1, old)
         cute.arch.barrier()
         lastf = cute.arch.atomic_add(dp + 1, cutlass.Int32(0))
-        # last contributor to this token converts fp32 -> bf16 and re-zeroes the fp32
-        # staging slice, so the combine buffer needs no prologue clear on the next call
+        # last contributor to this token reduces its TOPK partial rows in slot
+        # order (split chunks ascending within a slot); PS needs no re-zero because
+        # every element is overwritten on the next call
         if lastf == cutlass.Int32(TGTF - 1):
             fp = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
+            pv = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
             ob = cute.make_rmem_tensor(cute.make_layout(4), cutlass.BFloat16)
-            zf = cute.make_rmem_tensor(cute.make_layout(4), cutlass.Float32)
-            for q in cutlass.range_constexpr(4):
-                zf[q] = cutlass.Float32(0.0)
             for p in cutlass.range_constexpr(NFP):
                 a4 = p * (TPB * 4) + tid * 4
                 if a4 < H:
-                    fo = cutlass.Int64(tok) * cutlass.Int64(H) + cutlass.Int64(a4)
-                    srct = cute.make_tensor(
-                        (gOF.iterator + fo).align(FALGN), cute.make_layout(4)
-                    )
-                    cute.autovec_copy(srct, fp)
+                    for q in cutlass.range_constexpr(4):
+                        fp[q] = cutlass.Float32(0.0)
+                    # dynamic ranges: SP2 reaches this kernel as a staged value
+                    for k in cutlass.range(0, TOPK, 1, unroll=1):
+                        for bzr in cutlass.range(0, SP2, 1, unroll=1):
+                            cute.autovec_copy(
+                                cute.make_tensor(
+                                    (
+                                        gPS.iterator
+                                        + cutlass.Int64((tok * TOPK + k) * SP2 + bzr)
+                                        * cutlass.Int64(H)
+                                        + cutlass.Int64(a4)
+                                    ).align(FALGN),
+                                    cute.make_layout(4),
+                                ),
+                                pv,
+                            )
+                            for q in cutlass.range_constexpr(4):
+                                fp[q] = fp[q] + pv[q]
                     ob.store(fp.load().to(cutlass.BFloat16))
                     cute.autovec_copy(
                         ob,
                         cute.make_tensor(
-                            (gOb.iterator + fo).align(FALGN // 2), cute.make_layout(4)
+                            (
+                                gOb.iterator
+                                + cutlass.Int64(tok) * cutlass.Int64(H)
+                                + cutlass.Int64(a4)
+                            ).align(FALGN // 2),
+                            cute.make_layout(4),
                         ),
                     )
-                    cute.autovec_copy(zf, srct)
             if tid == 0:
                 cute.arch.atomic_exch(tcp + tok, cutlass.Int32(0))
         i2 = cute.arch.atomic_add(dp, cutlass.Int32(0))
@@ -1416,23 +1453,20 @@ def moe_jit(
     SP2: cutlass.Constexpr,
     BMAX: cutlass.Constexpr,
     NOF4: cutlass.Constexpr,
-    NH4: cutlass.Constexpr,
     NEL4: cutlass.Constexpr,
     NT13: cutlass.Constexpr,
     NT2: cutlass.Constexpr,
     TN1: cutlass.Constexpr,
     TN2: cutlass.Constexpr,
     NOROUTE: cutlass.Constexpr,
-    ZN4: cutlass.Constexpr,
     OOF: cutlass.Constexpr,
     AFUSE: cutlass.Constexpr,
     DOTC: cutlass.Constexpr = 0,
 ):
-    nzb = (NOF4 + NH4 + RTPB - 1) // RTPB
     if cutlass.const_expr(not NOROUTE):
-        k_route(gIds, gWts, gSC, gFS, E, EP, S, TOPK, BM, NOF4, NH4, BMAX, OOF).launch(
+        k_route(gIds, gWts, gSC, gFS, E, EP, S, TOPK, BM, BMAX, OOF, SP2, H).launch(
             stream=stream,
-            grid=(1 + nzb, 1, 1),
+            grid=(1, 1, 1),
             block=(RTPB, 1, 1),
             smem=(3 * EP + 4 * RTPB) * 4,
         )
@@ -1446,8 +1480,6 @@ def moe_jit(
         gA,
         gIds,
         BMAX,
-        OOF,
-        NOF4 * 4,
         N13,
         H,
         CP13,
@@ -1462,9 +1494,6 @@ def moe_jit(
         TOPK,
         E,
         S,
-        BMAX,
-        NT13,
-        ZN4,
         DOTC,
     ).launch(
         stream=stream,
@@ -1488,7 +1517,7 @@ def moe_jit(
         gO,
         BMAX,
         OOF,
-        NOF4 * 4,
+        S * SP2 * H,
         H,
         I,
         CP2,
@@ -1513,7 +1542,7 @@ def moe_jit(
         block=(TN2 * TPR2, 1, 1),
         smem=BM * KTP2 * 2,
     )
-    k_final(gFS, gO, NOF4, OOF).launch(
+    k_final(gFS, gO, NOF4, H, TOPK, SP2, OOF).launch(
         stream=stream, grid=((NOF4 + RTPB - 1) // RTPB, 1, 1), block=(RTPB, 1, 1)
     )
 
@@ -1715,7 +1744,7 @@ def _persistent_plan(T, H, I, N13, TOPK, S, dev, sf13, sf2):
         # reuse of slots that share an expert; keep them while sharing is rare.
         STREAM=bool(sf13[0] >= S * 4),
     )
-    return consts, OOF + T * H, 4 + S + T
+    return consts, OOF + S * SP2 * H, 4 + S + T
 
 
 def _tiled_plan(T, H, I, N13, E, TOPK, S, BM, sf13, sf2):
@@ -1752,20 +1781,18 @@ def _tiled_plan(T, H, I, N13, E, TOPK, S, BM, sf13, sf2):
         SP2=SP2,
         BMAX=BMAX,
         NOF4=(T * H) // 4,
-        NH4=(S * N13) // 4 if SP1 > 1 else 0,
         NEL4=(S * I) // 4,
         NT13=NT13,
         NT2=NT2,
         TN1=TN1,
         TN2=TN2,
         NOROUTE=noroute,
-        ZN4=(T * H) // 4 if noroute else 0,
         OOF=OOF,
         AFUSE=S <= 512,
         # A single deep FMA chain pays off only with enough row accumulators.
         DOTC=1 if BM >= 16 else 2,
     )
-    return consts, OOF + T * H + S, S + 3 * BMAX + 1
+    return consts, OOF + S * SP2 * H + S, 2 * S + 3 * BMAX + 1
 
 
 def _scale_shape(E: int, rows: int, k: int) -> tuple[int, int, int]:
@@ -1814,7 +1841,8 @@ def allocate_workspace(
 
     A workspace must not be used by two launches that can run concurrently.
     It is zero-initialized once: the persistent kernel restores its counters
-    and FP32 combine slice to zero on exit.
+    to zero on exit, and every FP32 partial it consumes is fully overwritten
+    by the next launch.
     """
     N13 = intermediate_size * (2 if is_gated else 1)
     _, _, sizes, _ = _entry(

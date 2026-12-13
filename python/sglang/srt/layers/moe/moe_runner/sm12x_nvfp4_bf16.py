@@ -78,10 +78,10 @@ class Sm12xNvfp4W4A16MoeQuantInfo(MoeQuantInfo):
 
 # Scratch buffers are keyed by (bucket tokens, hidden, inter, N13, experts,
 # top_k, device): every layer shares the same geometry, so one entry per
-# bucket serves the whole model. The kernel restores its counters/combine
-# slices to zero on exit, so a workspace is reusable across launches (and
-# safe under CUDA-graph replay); it must not be shared by two *concurrent*
-# launches, which per-layer sequential execution guarantees.
+# bucket serves the whole model. The kernel restores its counters to zero on
+# exit and fully overwrites its FP32 partial rows, so a workspace is reusable
+# across launches (and safe under CUDA-graph replay); it must not be shared by
+# two *concurrent* launches, which per-layer sequential execution guarantees.
 _WORKSPACE_CACHE: dict[tuple, list[torch.Tensor]] = {}
 # One flat scratch arena for all W4A4 buckets (workspace bytes scale linearly
 # with the token count, so buckets carved out of one max-size buffer replace
