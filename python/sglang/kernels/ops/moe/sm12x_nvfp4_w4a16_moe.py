@@ -1,7 +1,10 @@
-# Vendored verbatim from flashinfer PR #5735
+# Vendored from flashinfer PR #5735
 # (flashinfer/cute_gemm_dsl/sm12x_b16x_moe.py, merged 2026-10-02) to back the
 # sglang "sm12x_nvfp4_bf16" MoE runner backend on SM120/SM121 GPUs.
-# Only this provenance note was added; the code is otherwise unmodified.
+# Fork delta: the expert-merge step is a fixed-order deterministic combine
+# (fp32 GEMM2 partials + a k-ascending reduction kernel) instead of
+# nondeterministic fp32 atomics, so temperature-0 output is bit-reproducible.
+# See the "DETERMINISTIC COMBINE" notes below for the exact differences.
 # Copyright (c) 2026 by FlashInfer team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -1698,7 +1701,8 @@ def _persistent_plan(T, H, I, N13, TOPK, S, dev, sf13, sf2):
     if tiles is None:
         return None
     (_, TPR1, TN1, SP1, NST1, NT1), (_, TPR2, TN2, SP2, NST2, NT2) = tiles
-    assert SP1 == 1, "k_fused GEMM1 must stay single-split: h has no zero pass"
+    if SP1 != 1:
+        raise RuntimeError("k_fused GEMM1 must stay single-split: h has no zero pass")
     KT1 = TPR1 * KPT * NST1
     KT2 = TPR2 * KPT * NST2
     KTP1 = KT1 + (KT1 // 32) * 8
@@ -1755,8 +1759,10 @@ def _tiled_plan(T, H, I, N13, E, TOPK, S, BM, sf13, sf2):
     TPR1, TN1, SP1, NST1, NT13 = _plan(H, N13, nblk, BM, max_split=1)
     TPR2, TN2, SP2, NST2, NT2 = _plan(I, H, nblk, BM)
     # k_gemm1 has no zero pass for h: a split GEMM1 would atomically accumulate
-    # into stale rows. Exactness of the h scratch relies on this.
-    assert SP1 == 1, "GEMM1 must stay single-split: h has no zero pass"
+    # into stale rows, silently producing wrong values. The planner relies on
+    # max_split=1 keeping GEMM1 single-split.
+    if SP1 != 1:
+        raise RuntimeError("GEMM1 must stay single-split: h has no zero pass")
     KT1 = TPR1 * KPT * NST1
     KT2 = TPR2 * KPT * NST2
     BMAX = min(S, (S + min(E, S) * (BM - 1)) // BM + 1)
