@@ -243,6 +243,7 @@ def run_w4a16(T, only=None):
         key = (DEV, T, H, I, N13, E, TOPK)
         sizes = (fp, ip, max(1, S_of(T) * I))
         K._COMPILED[key] = [pers, consts, sizes, None]
+        fn = None
         try:
             fn, _out = w4a16_launch_factory(T, x, ids, wts, W, sizes)
             t, best = timeit(fn)
@@ -250,7 +251,7 @@ def run_w4a16(T, only=None):
             log(f"w4a16 T={T} {name:26s} med={t:9.1f} us  min={best:9.1f}")
         except Exception as exc:
             log(f"w4a16 T={T} {name:26s} FAILED {str(exc)[:120]}")
-        del fn
+        fn = None
         K._COMPILED.pop(key, None)
         gc.collect()
         torch.cuda.empty_cache()
