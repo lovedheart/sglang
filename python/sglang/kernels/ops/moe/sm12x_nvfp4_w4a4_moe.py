@@ -23,7 +23,7 @@ All launches run on the caller's stream without host synchronization:
 
 1. route: histogram, scan and scatter of (token, expert) pairs into expert-major
    order plus the ragged M-tile work list of both grouped GEMMs; the other CTAs
-   quantize ``hidden_states`` to NVFP4 once per token;
+   A separate launch quantizes ``hidden_states`` to NVFP4 once per token.
 2. GEMM1: grouped NVFP4 x NVFP4 tensor-core GEMM (K = H); for SwiGLU the
    activation and the NVFP4 quantization of the intermediate are fused into its
    epilogue;
@@ -222,7 +222,7 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
         nl = cute.make_layout((s[0], s[1][0], s[1][1]), stride=(d[0], d[1][0], d[1][1]))
         return cute.make_fragment_like(cute.make_tensor(p.iterator, nl))
 
-    # ---------------- parallel routing + activation quantization + zero-fill
+    # ---------------- parallel routing + activation quantization
     # v2: routing split across launches so no single CTA walks all P slots.
     NQ = T * (H // 64)
     HCH = 4096  # ids per histogram/placement block
@@ -1232,7 +1232,7 @@ def allocate_workspace(
     Every entry is rewritten from the inputs on each call -- except ``ps``
     rows of out-of-range expert ids, which the ``si`` inverse map keeps
     unread. ``ps`` dominates the footprint at ``top_k * T * H * 4`` bytes
-    (~40x the BF16 output at top-10); the runner sizes it per token bucket.
+    (20x the BF16 output at top-10); the runner sizes it per token bucket.
     A workspace must not be used by two launches that can run concurrently.
     """
     N13 = intermediate_size * (2 if is_gated else 1)

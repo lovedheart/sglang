@@ -3,8 +3,9 @@
 (vendored CuTe DSL kernel from flashinfer PR #5735).
 
 Synthetic weights: verifies kernel arithmetic, fork swizzle_blockscale layout
-compatibility, out-of-range expert routing, bucket padding, and CUDA-graph
-replay determinism against a dequantized BF16 reference. Also covers
+compatibility, out-of-range expert routing, bucket padding, CUDA-graph replay
+determinism, repeated-call bit exactness (tiled and persistent paths) and
+batch invariance of the tall-tile path against a dequantized BF16 reference. Also covers
 checkpoints that store independent gate/up global scales (the MTP draft
 module does), which the quant method folds onto GEMM2's scale."""
 
@@ -192,16 +193,52 @@ def test_sm12x_w4a16_repeat_bit_exactness():
             )
 
 
+def test_sm12x_w4a16_batch_invariance_tall_tiles():
+    """Batched tall-tile (BM=8) output must match per-token BM=1 output.
+    Guards the multi-row tile paths against deterministic-but-wrong combine
+    (a wrong fixed order still passes the repeat tests above)."""
+    torch.manual_seed(9)
+    E, H, I, TOPK, T = 64, 2560, 640, 10, 200  # S=2000 -> BM=8
+    q, _ = _make_layer(E, H, I)
+    x = torch.randn(T, H, dtype=torch.bfloat16, device=DEV)
+    ids = torch.randint(0, E, (T, TOPK), dtype=torch.int32, device=DEV)
+    wts = torch.rand(T, TOPK, dtype=torch.float32, device=DEV)
+    with torch.no_grad():
+        batched = fused_experts_none_to_sm12x_nvfp4_bf16(
+            _Dispatch(x, ids, wts), q, _Cfg()
+        ).hidden_states
+        worst = 0.0
+        for t in range(T):
+            # clone(): row slices of [T, TOPK] tensors break the kernels'
+            # 16-byte base-pointer assumption on some offsets
+            one = fused_experts_none_to_sm12x_nvfp4_bf16(
+                _Dispatch(
+                    x[t : t + 1].clone(), ids[t : t + 1].clone(), wts[t : t + 1].clone()
+                ),
+                q,
+                _Cfg(),
+            ).hidden_states
+            d = (one.float() - batched[t].float()).abs().max().item()
+            worst = max(worst, d)
+    # same fp32 math up to split-count association, then one bf16 rounding
+    assert worst <= 2 * 2**-8 * batched.float().abs().max().item(), (
+        f"tall-tile batch output diverges from per-token output: {worst:.3e}"
+    )
+
+
 def test_sm12x_w4a16_persistent_path_bit_exactness(monkeypatch):
     """The persistent (fused single-launch) path must be bit-reproducible too:
     its combine happens in the last contributor per token and shares the same
-    fixed slot-order sum as k_final. Shapes are unique so the tiled tests in
-    this file keep their own _COMPILED entries."""
+    fixed slot-order sum as k_final. TOPK=4 and unique (H, I, TOPK) keep this
+    off the _COMPILED cache entries the tiled tests already pinned (the cache
+    is keyed by shape only, not by the persistent env flag). TOPK >= 3 also
+    matters: a two-addend sum is commutative, so TOPK=2 would not detect a
+    reverted unordered combine."""
     monkeypatch.setenv("SGLANG_SM12X_W4A16_PERSISTENT", "1")
     torch.manual_seed(7)
-    E, H, I, TOPK = 8, 256, 128, 2
+    E, H, I, TOPK = 8, 256, 128, 4
     q, raw = _make_layer(E, H, I)
-    for T in (1, 40):  # S = 2..80 routed slots keeps the fused BM == 1 path
+    for T in (1, 40):  # S = 4..160 routed slots keeps the fused BM == 1 path
         x = torch.randn(T, H, dtype=torch.bfloat16, device=DEV)
         ids = torch.randint(0, E, (T, TOPK), dtype=torch.int32, device=DEV)
         wts = torch.rand(T, TOPK, dtype=torch.float32, device=DEV)
