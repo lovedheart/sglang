@@ -78,19 +78,6 @@ _PTX_F4X8 = (
 )
 
 
-_PTX_RED_V4 = (
-    "{\n.reg .b64 pol;\n"
-    "createpolicy.fractional.L2::evict_last.b64 pol, 1.0;\n"
-    "red.global.add.noftz.L2::cache_hint.v4.bf16x2 [{$r0}], "
-    "{ {$r1},{$r2},{$r3},{$r4} }, pol;\n}\n"
-)
-
-
-def _red_v4(addr, a, b, c, d):
-    """One 16B vector reduction == four packed bf16x2 adds (sm_90+ PTX 8.1)."""
-    prims.inline_ptx_hl(_PTX_RED_V4, read_only_args=[addr, a, b, c, d])
-
-
 def _sw(ptr, word_off, align=16):
     return cute.make_ptr(
         U32, ptr.toint() + word_off * 4, cute.AddressSpace.smem, assumed_align=align
@@ -375,12 +362,14 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
                 tac = tac + nt
 
     @cute.kernel
-    def k_place(mIds, mW, mAux, mHst, mPt, mPw):
+    def k_place(mIds, mW, mAux, mHst, mPt, mPw, mSi):
         # Second-level placement. Expert destination spans are expert-major
         # over ALL slots: mAux[e] (from k_scan) is the global start of expert
         # e; the block adds the per-expert count of earlier histogram blocks
         # and then scatters with fast shared-memory atomics, so hot-expert
-        # skew cannot serialize on one global L2 line.
+        # skew cannot serialize on one global L2 line. mSi records the inverse
+        # map (pair -> slot) so k_combine can sum each token's rows in fixed
+        # k-order; a pair whose expert id is out of range gets -1.
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
         smem = utils.SmemAllocator()
@@ -397,9 +386,11 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
         cute.arch.sync_threads()
         for i in cutlass.range(tid, n, NTHR, unroll=1):
             e = mIds[lo + i]
+            mSi[lo + i] = I32(-1)
             if e >= I32(0):
                 if e < I32(E):
                     slot = cute.arch.atomic_add(cur.iterator + e, I32(1), scope="cta")
+                    mSi[lo + i] = slot
                     mPt[slot] = I32((lo + i) // TOPK)
                     mPw[slot] = mW[lo + i]
 
@@ -448,6 +439,41 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
                 for w in cutlass.range_constexpr(2):
                     mAqW[wbase + b * 2 + w] = _pack_fp4x8(v, b * 16 + w * 8, ratio)
 
+    @cute.kernel
+    def k_combine(mSi, mPs, mOut):
+        # Fixed-order combine: token t's output is the FP32 sum of the rows
+        # mSi[t*TOPK + k] of mPs taken in ascending k, rounded to BF16 once.
+        # Bit-identical across runs; arrival order no longer reaches the sum.
+        tid, _, _ = cute.arch.thread_idx()
+        bid, _, _ = cute.arch.block_idx()
+        idx = I64(bid) * NTHR + tid
+        nch = H // 8
+        if idx < I64(T * nch):
+            t = I32(idx // nch)
+            c = I32(idx % nch) * 8
+            acc = cute.make_rmem_tensor(cute.make_layout(8), F32)
+            for j in cutlass.range_constexpr(8):
+                acc[j] = F32(0.0)
+            for k in cutlass.range_constexpr(TOPK):
+                slot = mSi[t * TOPK + k]
+                if slot >= 0:
+                    v = cute.make_rmem_tensor(cute.make_layout(8), F32)
+                    cute.autovec_copy(
+                        cute.make_tensor(
+                            mPs.iterator + I64(slot) * H + c, cute.make_layout(8)
+                        ),
+                        v,
+                    )
+                    for j in cutlass.range_constexpr(8):
+                        acc[j] = acc[j] + v[j]
+            rv = cute.make_rmem_tensor(cute.make_layout(8), BF16)
+            for j in cutlass.range_constexpr(8):
+                rv[j] = acc[j].to(BF16)
+            cute.autovec_copy(
+                rv,
+                cute.make_tensor(mOut.iterator + I64(t) * H + c, cute.make_layout(8)),
+            )
+
     # --------------------------------------------------------------- grouped GEMM
     def gemm_kernel(TK, ST, K, NPAD, NCOL, is2, fuse=False, gath=False, epad=0):
         sfa_words_total = (K // 64) * BM
@@ -469,11 +495,6 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
         reps_a = (nsfa + NTHR - 1) // NTHR
         reps_b = max(1, nsfb // NTHR)
         NPB = NPAD // 128
-        NVAL = BM * BN // NTHR  # accumulator values per thread
-        HALFV = NVAL * 64 // BN  # values belonging to one 64-wide N half
-        NHALF = BN // 64  # number of 64-wide N halves
-        NCH = (BM * 8) // NTHR  # 16B output chunks per thread per half
-        CPR = 64 // 8  # 16B chunks per row in a half
         nfuse = 64 * nk
         reps_f = max(1, nfuse // NTHR)
         sfb_flat = (NCOL % 128 == 0) and not fuse
@@ -566,9 +587,6 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
                 stok = smem.allocate_tensor(
                     I32, cute.make_layout(BM), byte_alignment=16
                 )
-            if cutlass.const_expr(is2):
-                srw = smem.allocate_tensor(F32, cute.make_layout(BM), byte_alignment=16)
-                stk = smem.allocate_tensor(I32, cute.make_layout(BM), byte_alignment=16)
             sfa_w = smem.allocate_tensor(
                 U32, cute.make_layout(sfa_words_total), byte_alignment=1024
             )
@@ -581,11 +599,6 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
                 )
             if cutlass.const_expr(fuse):
                 sEp = cute.make_tensor(
-                    cute.recast_ptr(sfa_w.iterator, dtype=BF16),
-                    cute.make_layout((BM, 64), stride=(64, 1)),
-                )
-            if cutlass.const_expr(is2):
-                sEp2 = cute.make_tensor(
                     cute.recast_ptr(sfa_w.iterator, dtype=BF16),
                     cute.make_layout((BM, 64), stride=(64, 1)),
                 )
@@ -1038,40 +1051,18 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
                         for w in cutlass.range_constexpr(2):
                             mQw[wb + w] = _pack_fp4x8(vq, w * 8, ratio)
                 elif cutlass.const_expr(is2):
-                    obase = mOut.iterator.toint()
-                    if tid < I32(BM):
-                        rwv = F32(0.0)
-                        tkv = I32(0)
-                        if tid < rows:
-                            rwv = mPw[r0 + tid] * scale
-                            tkv = mPt[r0 + tid]
-                        srw[tid] = rwv
-                        stk[tid] = tkv
-                    for hf in cutlass.range_constexpr(NHALF):
-                        cute.arch.sync_threads()
-                        for i in cutlass.range_constexpr(hf * HALFV, (hf + 1) * HALFV):
-                            m = idt[i][0]
-                            sEp2[m, idt[i][1] - hf * 64] = (acc[i] * srw[m]).to(BF16)
-                        cute.arch.sync_threads()
-                        for ch in cutlass.range_constexpr(NCH):
-                            ii = tid + ch * NTHR
-                            m = ii // CPR
-                            j = ii % CPR
-                            if m < rows:
-                                rv = cute.make_rmem_tensor(cute.make_layout(4), I32)
-                                cute.autovec_copy(
-                                    cute.make_tensor(
-                                        _sw(sEp2.iterator, m * 32 + j * 4, 16),
-                                        cute.make_layout(4),
-                                    ),
-                                    rv,
-                                )
-                                adr = (
-                                    obase
-                                    + (I64(stk[m]) * NCOL + I64(n0 + hf * 64 + j * 8))
-                                    * 2
-                                )
-                                _red_v4(adr, rv[0], rv[1], rv[2], rv[3])
+                    # Deterministic combine: each slot contributes exactly one
+                    # row, stored as FP32 (router weight folded in); k_combine
+                    # later sums the TOPK rows per token in fixed k-order.
+                    gC = cute.make_tensor(
+                        _gp(mOut, F32, (I64(r0) * NCOL + I64(n0)) * 4),
+                        cute.make_layout((BM, BN), stride=(NCOL, 1)),
+                    )
+                    tCgC = thr_mma.partition_C(gC)
+                    for i in cutlass.range_constexpr(cute.size(acc)):
+                        m = idt[i][0]
+                        if m < rows:
+                            tCgC[i] = acc[i] * (scale * mPw[r0 + m])
                 else:
                     gC = cute.make_tensor(
                         _gp(mOut, F32, (I64(r0) * NCOL + I64(n0)) * 4),
@@ -1109,6 +1100,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
         mMeta,
         mAux,
         mHst,
+        mSi,
+        mPs,
         mAq1W,
         mAq1B,
         mSf1W,
@@ -1129,7 +1122,7 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
         k_scan(mHst, mAux, mWk, mMeta).launch(
             grid=[1, 1, 1], block=[NTR, 1, 1], stream=stream
         )
-        k_place(mIds, mW, mAux, mHst, mPt, mPw).launch(
+        k_place(mIds, mW, mAux, mHst, mPt, mPw, mSi).launch(
             grid=[NB, 1, 1], block=[NTHR, 1, 1], stream=stream
         )
         k_gemm1(
@@ -1168,13 +1161,18 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
             mA2,
             mWk,
             mMeta,
-            mOut,
+            mPs,
             mPw,
             mPt,
             mAq2W,
             mSf2B,
             mA2,
         ).launch(grid=[NT2, GY, 1], block=[NTHR, 1, 1], stream=stream)
+        k_combine(mSi, mPs, mOut).launch(
+            grid=[(T * (H // 8) + NTHR - 1) // NTHR, 1, 1],
+            block=[NTHR, 1, 1],
+            stream=stream,
+        )
 
     return prog, dict(P=P, PA=PA, WMAX=WMAX)
 
@@ -1220,6 +1218,8 @@ def _entry(T, H, I, N13, E, TOPK, dev):
             ((1 if swiglu else P * N13,), torch.float32),  # ReLU2 GEMM1 output
             ((PA * (I // 2),), torch.uint8),  # NVFP4 intermediate
             ((PA * (I // 16),), torch.uint8),  # its block scales
+            ((P,), torch.int32),  # inverse slot map (pair -> slot, -1 if dead)
+            ((P * H,), torch.float32),  # FP32 per-slot GEMM2 partial rows
         )
         entry = [prog, shapes, None]
         _COMPILED[key] = entry
@@ -1237,8 +1237,10 @@ def allocate_workspace(
 ) -> list[torch.Tensor]:
     """Scratch for one ``run_moe_w4a4`` token count.
 
-    Every byte is rewritten from the inputs on each call, but a workspace must
-    not be used by two launches that can run concurrently.
+    Every entry is rewritten from the inputs on each call -- except ``ps``
+    rows of out-of-range expert ids, which the ``si`` inverse map keeps
+    unread. A workspace must not be used by two launches that can run
+    concurrently.
     """
     N13 = intermediate_size * (2 if is_gated else 1)
     _, shapes, _ = _entry(
@@ -1290,7 +1292,9 @@ def run_moe_w4a4(
 
     Requires ``H % 128 == 0`` and ``I % 64 == 0``. Kernels are specialized and
     cached per token count and geometry; the first call for a new shape
-    compiles and must not run under CUDA graph capture.
+    compiles and must not run under CUDA graph capture. The combine reduces
+    FP32 per-slot partials in fixed k-order, so identical inputs give
+    bit-identical outputs.
     """
     T, H = hidden_states.shape
     E, N13, _ = w13.shape
@@ -1312,7 +1316,7 @@ def run_moe_w4a4(
         workspace = allocate_workspace(T, H, I, E, TOPK, N13 == 2 * I, dev)
     elif [tuple(t.shape) for t in workspace] != [s for s, _ in shapes]:
         raise ValueError("workspace was allocated for a different shape.")
-    pt, pw, wk, mt, aux, hst, aq1, sf1, hb, aq2, sf2 = workspace
+    pt, pw, wk, mt, aux, hst, aq1, sf1, hb, aq2, sf2, si, ps = workspace
 
     args = (
         topk_ids.reshape(-1),
@@ -1332,6 +1336,8 @@ def run_moe_w4a4(
         mt,
         aux,
         hst,
+        si,
+        ps,
         aq1.view(torch.int32),
         aq1,
         sf1.view(torch.int32),
