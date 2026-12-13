@@ -82,6 +82,8 @@ class Sm12xNvfp4W4A16MoeQuantInfo(MoeQuantInfo):
 # exit and fully overwrites its FP32 partial rows, so a workspace is reusable
 # across launches (and safe under CUDA-graph replay); it must not be shared by
 # two *concurrent* launches, which per-layer sequential execution guarantees.
+# One scratch set per (bucket, shape, arm). No eviction needed: buckets come
+# from a fixed ladder, so the entry count is bounded by buckets x shapes.
 _WORKSPACE_CACHE: dict[tuple, list[torch.Tensor]] = {}
 # One flat scratch arena for all W4A4 buckets (workspace bytes scale linearly
 # with the token count, so buckets carved out of one max-size buffer replace
