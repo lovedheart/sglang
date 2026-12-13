@@ -43,24 +43,23 @@ def _dequant(w_u8, sf, gs):
 
 
 def _make_layer(E, H, I, seed):
-    """Random packed NVFP4 weights with unit global scales (keeps the fixed
+    """Random packed NVFP4 weights with mild global scales (keeps the fixed
     activation scales below in a sane dynamic range)."""
     torch.manual_seed(seed)
     w13 = torch.randint(0, 256, (E, 2 * I, H // 2), dtype=torch.uint8, device=DEV)
     w13_sf = (torch.rand(E, 2 * I, H // 16, device=DEV) * 0.05).to(torch.float8_e4m3fn)
     w2 = torch.randint(0, 256, (E, H, I // 2), dtype=torch.uint8, device=DEV)
     w2_sf = (torch.rand(E, H, I // 16, device=DEV) * 0.05).to(torch.float8_e4m3fn)
-    one = torch.ones(E, dtype=torch.float32, device=DEV)
+    one = (10 ** torch.empty(E, device=DEV).uniform_(-0.6, 0.6)).float()
     return w13, w13_sf, w2, w2_sf, one
 
 
-def _reference(w13, w13_sf, w2, w2_sf, x, ids, wts):
+def _reference(w13, w13_sf, w2, w2_sf, gs, x, ids, wts):
     E = w13.shape[0]
     I = w13.shape[1] // 2
-    ones = torch.ones(E, dtype=torch.float32, device=DEV)
-    g13 = _dequant(w13[:, :I], w13_sf[:, :I], ones)
-    u13 = _dequant(w13[:, I:], w13_sf[:, I:], ones)
-    w2d = _dequant(w2, w2_sf, ones)
+    g13 = _dequant(w13[:, :I], w13_sf[:, :I], gs)
+    u13 = _dequant(w13[:, I:], w13_sf[:, I:], gs)
+    w2d = _dequant(w2, w2_sf, gs)
     out = torch.zeros(x.shape[0], x.shape[1], dtype=torch.float32, device=DEV)
     for t in range(x.shape[0]):
         for j in range(ids.shape[1]):
@@ -105,11 +104,32 @@ def test_sm12x_w4a4_matches_dequant_reference():
     E, H, I, TOPK, T = 8, 256, 128, 2, 4
     w13, w13_sf, w2, w2_sf, gs = _make_layer(E, H, I, seed=0)
     x, ids, wts = _inputs(E, H, TOPK, T, seed=1, dead_slots=True)
+    ws = allocate_workspace(T, H, I, E, TOPK, True, DEV)
     got = _run(
-        w13, swizzle_blockscale(w13_sf), w2, swizzle_blockscale(w2_sf), gs, x, ids, wts
+        w13,
+        swizzle_blockscale(w13_sf),
+        w2,
+        swizzle_blockscale(w2_sf),
+        gs,
+        x,
+        ids,
+        wts,
+        ws=ws,
     )
     assert torch.equal(got[2], torch.zeros_like(got[2])), "all-dead token not zero"
-    ref = _reference(w13, w13_sf, w2, w2_sf, x, ids, wts)
+    # The combine must sum the k-ascending partial rows recorded in the
+    # inverse map: reconstruct the FP32 sum from ps/si and require bit
+    # equality, not just determinism. ws[11]=si, ws[12]=ps.
+    si, ps = ws[11], ws[12]
+    rows = ps.view(T * TOPK, H).float()
+    expect = torch.zeros(T, H, dtype=torch.float32, device=DEV)
+    for t in range(T):
+        for k in range(TOPK):
+            slot = si[t * TOPK + k].item()
+            if slot >= 0:
+                expect[t] += rows[slot]
+    assert torch.equal(got, expect.to(torch.bfloat16)), "combine order != k-ascending"
+    ref = _reference(w13, w13_sf, w2, w2_sf, gs, x, ids, wts)
     mask = torch.ones(T, dtype=torch.bool, device=DEV)
     mask[2] = False
     rel = (

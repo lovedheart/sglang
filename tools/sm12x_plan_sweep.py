@@ -326,6 +326,7 @@ def run_w4a4(T, only=None):
     a2 = torch.ones((), device=DEV)
     out = torch.empty(T, H, dtype=torch.bfloat16, device=DEV)
     res = {}
+    ws = None
     for name, kw in w4a4_variants():
         if only and only not in name:
             continue
@@ -355,7 +356,7 @@ def run_w4a4(T, only=None):
             log(f"w4a4  T={T} {name:26s} med={t:9.1f} us  min={best:9.1f}")
         except Exception as exc:
             log(f"w4a4  T={T} {name:26s} FAILED {str(exc)[:120]}")
-        del ws
+        ws = None  # also fixes: del ws raised UnboundLocalError on early failure
         gc.collect()
         torch.cuda.empty_cache()
     w4a4_source_patch(M)  # restore pristine _build
