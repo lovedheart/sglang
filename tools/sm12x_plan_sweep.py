@@ -210,7 +210,7 @@ def w4a16_variants(T):
             }  # order must match moe_jitA constexprs
             if TN1 * TPR1 <= 256 and TN2 * TPR2 <= 256:  # SM max block width
                 out.append(
-                    (f"persist_tpb{tpb}", (consts, OOF + T * H, 4 + S + T, True))
+                    (f"persist_tpb{tpb}", (consts, OOF + S * SP2 * H, 4 + S + T, True))
                 )
     # tiled: force BM ladder
     for BM in (1, 2, 4, 8, 16, 32, 64):

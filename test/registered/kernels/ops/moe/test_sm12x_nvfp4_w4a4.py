@@ -13,6 +13,7 @@ out-of-range expert ids contributing nothing."""
 
 import pytest
 import torch
+
 from sglang.kernels.ops.moe.sm12x_nvfp4_w4a4_moe import (
     allocate_workspace,
     run_moe_w4a4,
