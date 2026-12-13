@@ -23,13 +23,15 @@ All launches run on the caller's stream without host synchronization:
 
 1. route: histogram, scan and scatter of (token, expert) pairs into expert-major
    order plus the ragged M-tile work list of both grouped GEMMs; the other CTAs
-   quantize ``hidden_states`` to NVFP4 once per token and zero the output;
+   quantize ``hidden_states`` to NVFP4 once per token;
 2. GEMM1: grouped NVFP4 x NVFP4 tensor-core GEMM (K = H); for SwiGLU the
    activation and the NVFP4 quantization of the intermediate are fused into its
    epilogue;
 3. ReLU2 only: activation and NVFP4 quantization of the intermediate;
-4. GEMM2: grouped NVFP4 x NVFP4 GEMM (K = I, N = H) whose router-weighted BF16
-   partials are reduced into the output.
+4. GEMM2: grouped NVFP4 x NVFP4 GEMM (K = I, N = H) storing each slot's
+   router-weighted FP32 partial row;
+5. combine: each token's TOPK partial rows are summed in fixed k-order and
+   rounded to BF16 once, so identical inputs give bit-identical outputs.
 
 Activations use 16-element E4M3 block scales, ``s = e4m3(min(amax * g / 6,
 448))``, with a per-layer global scale ``g``. A slot whose expert id is outside
@@ -38,7 +40,7 @@ nothing to the output.
 """
 
 # v2 fork (lovedheart, 2026-11-25): the single-CTA k_prep routing is
-# replaced by parallel k_quant_out/k_hist/k_scan/k_place; GEMM numerics
+# replaced by parallel k_quant/k_hist/k_scan/k_place; GEMM numerics
 # untouched.
 
 from typing import Optional
@@ -171,7 +173,9 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
         return 64, 2
 
     PANEL1 = BM * 128 if swiglu else 0
-    PANEL2 = BM * 128
+    # GEMM2's epilogue writes FP32 partial rows straight to gmem: no on-chip
+    # staging panel is reserved any more.
+    PANEL2 = 0
     # GEMM1 keeps the widest K tile it can: long contiguous weight bursts matter
     # more there than occupancy.  GEMM2's K is short enough that its whole work item
     # already fits in one stage set, so the block has no intra-block load/compute
@@ -221,69 +225,58 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
     # ---------------- parallel routing + activation quantization + zero-fill
     # v2: routing split across launches so no single CTA walks all P slots.
     NQ = T * (H // 64)
-    NZ = T * (H // 8)
     HCH = 4096  # ids per histogram/placement block
     NB = (P + HCH - 1) // HCH
 
     @cute.kernel
-    def k_quant_out(mX, mGs, mAqW, mSfB, mOut):
+    def k_quant(mX, mGs, mAqW, mSfB):
         tid, _, _ = cute.arch.thread_idx()
         bid, _, _ = cute.arch.block_idx()
-        idx = bid * NTHR + tid
-        if idx < I32(NZ):
-            rz = cute.make_rmem_tensor(cute.make_layout(8), BF16)
-            for j in cutlass.range_constexpr(8):
-                rz[j] = BF16(0.0)
+        q = bid * NTHR + tid
+        if q < I32(NQ):
+            nch = H // 64
+            tk_ = q // nch
+            c = q % nch
+            g = mGs[0]
+            rx = cute.make_rmem_tensor(cute.make_layout(64), BF16)
             cute.autovec_copy(
-                rz,
-                cute.make_tensor(mOut.iterator + I64(idx) * 8, cute.make_layout(8)),
+                cute.make_tensor(
+                    mX.iterator + (I64(tk_) * H + I64(c) * 64),
+                    cute.make_layout(64),
+                ),
+                rx,
             )
-        else:
-            q = idx - I32(NZ)
-            if q < I32(NQ):
-                nch = H // 64
-                tk_ = q // nch
-                c = q % nch
-                g = mGs[0]
-                rx = cute.make_rmem_tensor(cute.make_layout(64), BF16)
-                cute.autovec_copy(
-                    cute.make_tensor(
-                        mX.iterator + (I64(tk_) * H + I64(c) * 64),
-                        cute.make_layout(64),
-                    ),
-                    rx,
-                )
-                v = cute.make_rmem_tensor(cute.make_layout(64), F32)
-                for j in cutlass.range_constexpr(64):
-                    v[j] = rx[j].to(F32)
-                sreg = cute.make_rmem_tensor(cute.make_layout(4), E4M3)
-                sbyt = cute.recast_tensor(sreg, U8)
-                for b in cutlass.range_constexpr(4):
-                    am = F32(0.0)
-                    for j in cutlass.range_constexpr(16):
-                        x = v[b * 16 + j]
-                        am = cute.arch.fmax(am, cute.arch.fmax(x, -x))
-                    sc = -cute.arch.fmax(-(am * (g * F32(1.0 / 6.0))), F32(-448.0))
-                    sbyt[b] = U8(_e4m3_byte(sc))
-                rw = cute.make_rmem_tensor(cute.make_layout(8), I32)
-                for b in cutlass.range_constexpr(4):
-                    ratio = g / cute.arch.fmax(sreg[b].to(F32), F32(1.0e-20))
-                    for w in cutlass.range_constexpr(2):
-                        rw[b * 2 + w] = _pack_fp4x8(v, b * 16 + w * 8, ratio)
-                cute.autovec_copy(
-                    rw,
-                    cute.make_tensor(
-                        mAqW.iterator + (I64(tk_) * (H // 8) + I64(c) * 8),
-                        cute.make_layout(8),
-                    ),
-                )
-                cute.autovec_copy(
-                    sbyt,
-                    cute.make_tensor(
-                        mSfB.iterator + (I64(tk_) * (H // 16) + I64(c) * 4),
-                        cute.make_layout(4),
-                    ),
-                )
+            v = cute.make_rmem_tensor(cute.make_layout(64), F32)
+            for j in cutlass.range_constexpr(64):
+                v[j] = rx[j].to(F32)
+            sreg = cute.make_rmem_tensor(cute.make_layout(4), E4M3)
+            sbyt = cute.recast_tensor(sreg, U8)
+            for b in cutlass.range_constexpr(4):
+                am = F32(0.0)
+                for j in cutlass.range_constexpr(16):
+                    x = v[b * 16 + j]
+                    am = cute.arch.fmax(am, cute.arch.fmax(x, -x))
+                sc = -cute.arch.fmax(-(am * (g * F32(1.0 / 6.0))), F32(-448.0))
+                sbyt[b] = U8(_e4m3_byte(sc))
+            rw = cute.make_rmem_tensor(cute.make_layout(8), I32)
+            for b in cutlass.range_constexpr(4):
+                ratio = g / cute.arch.fmax(sreg[b].to(F32), F32(1.0e-20))
+                for w in cutlass.range_constexpr(2):
+                    rw[b * 2 + w] = _pack_fp4x8(v, b * 16 + w * 8, ratio)
+            cute.autovec_copy(
+                rw,
+                cute.make_tensor(
+                    mAqW.iterator + (I64(tk_) * (H // 8) + I64(c) * 8),
+                    cute.make_layout(8),
+                ),
+            )
+            cute.autovec_copy(
+                sbyt,
+                cute.make_tensor(
+                    mSfB.iterator + (I64(tk_) * (H // 16) + I64(c) * 4),
+                    cute.make_layout(4),
+                ),
+            )
 
     @cute.kernel
     def k_hist(mIds, mHst):
@@ -1114,9 +1107,8 @@ def _build(T, H, I, N13, E, TOPK, swiglu):
         mOut,
         stream: cuda.CUstream,
     ):
-        npz = (NZ + NQ + NTHR - 1) // NTHR
-        k_quant_out(mX, mA13, mAq1W, mSf1B, mOut).launch(
-            grid=[npz, 1, 1], block=[NTHR, 1, 1], stream=stream
+        k_quant(mX, mA13, mAq1W, mSf1B).launch(
+            grid=[(NQ + NTHR - 1) // NTHR, 1, 1], block=[NTHR, 1, 1], stream=stream
         )
         k_hist(mIds, mHst).launch(grid=[NB, 1, 1], block=[NTHR, 1, 1], stream=stream)
         k_scan(mHst, mAux, mWk, mMeta).launch(
@@ -1239,8 +1231,9 @@ def allocate_workspace(
 
     Every entry is rewritten from the inputs on each call -- except ``ps``
     rows of out-of-range expert ids, which the ``si`` inverse map keeps
-    unread. A workspace must not be used by two launches that can run
-    concurrently.
+    unread. ``ps`` dominates the footprint at ``top_k * T * H * 4`` bytes
+    (~40x the BF16 output at top-10); the runner sizes it per token bucket.
+    A workspace must not be used by two launches that can run concurrently.
     """
     N13 = intermediate_size * (2 if is_gated else 1)
     _, shapes, _ = _entry(
