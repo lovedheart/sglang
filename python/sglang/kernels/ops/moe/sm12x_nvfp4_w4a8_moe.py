@@ -11,8 +11,10 @@ Five phases, mirroring the sm12x_nvfp4_bf16 runner structure:
 Scale bytes are e4m3 magnitudes whose bit 7 is a MixFP4 selector: 0 = NVFP4
 e2m1 nibble, 1 = e0m3 integer nibble {0..7}. Decode runs through PRMT register
 tables at ~1 instruction per weight (bit-exact vs the previous where-chain for
-flag=0); e2m1 * e4m3_sf is computed in fp32 and rounded once to fp8 (~0.03 rel
-error floor) before the fp8 tensor-core dot.
+flag=0); the scaled product lands on fp8 with a single RTNE rounding (~0.03
+rel error floor) before the fp8 tensor-core dot -- by default via the
+half-domain fused path (exact in f16, see _PRMT_ASM_H2), with an fp32
+multiply chain kept as SGLANG_SM12X_W4A8_H2DECODE=0 fallback.
 
 Finalize is deterministic and CUDA-graph safe: GEMM2 writes one BF16 partial
 per routed pair (sid-indexed, single writer per row) and a fixed-k-order FP32
@@ -65,9 +67,10 @@ _FUSED2_ENV = _cfg("SGLANG_SM12X_W4A8_FUSED2")  # BN, BK, warps, stages
 # RTX PRO 5090, E=512 topk=10 H=2560 I=640): at low tpe the small tile cuts
 # padding waste and GEMM1 latency; at high tpe BM=64 fused wins (BM=128
 # collapses at T=4096, BN=128 tiles lose on the weight-heavy GEMM2).
-# Cache gate re-tuned on RTX PRO 6000 fused path (T=2048 tpe=40 neutral,
-# T=4096 tpe=80 -29%): below 48 the doubled streamed fp8 bytes still cost
-# more than the decode they remove.
+# Cache gate re-tuned on RTX PRO 6000 fused path WITH the H2 decode
+# (T=3072 tpe=60: uncached still wins; T=3584 tpe=70: both-stacks -19%):
+# H2 removed most of the decode tax, so below 64 tokens/expert the doubled
+# streamed fp8 bytes cost more than the decode they remove.
 _FPCACHE_MIN_TPE = float(os.environ.get("SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE", "64"))
 _SMALL = (32, (256, 128, 8, 3), (128, 128, 4, 3), False)
 _LARGE = (64, (256, 128, 8, 3), (128, 64, 4, 2), True)
@@ -78,7 +81,12 @@ _OVERRIDE = None  # bench hook: (block_m, cfg1, cfg2, fused) pins all choices
 # Half-domain fused decode (see _PRMT_ASM_H2): bit-identical by construction
 # and ~1.2x faster uncached on RTX PRO 6000, so it is the default; set
 # SGLANG_SM12X_W4A8_H2DECODE=0 to fall back to the f32 decode chain.
-_USE_DECODE_H2 = os.environ.get("SGLANG_SM12X_W4A8_H2DECODE", "1") != "0"
+_USE_DECODE_H2 = os.environ.get("SGLANG_SM12X_W4A8_H2DECODE", "1").lower() not in (
+    "0",
+    "off",
+    "false",
+    "no",
+)
 
 
 def _select(num_tokens, top_k, num_experts):
@@ -200,8 +208,9 @@ def _decode_prmt(packed, flag):
 
 
 # Fused decode+scale in the f16 domain. The e2m1/e0m3 magnitudes (significand
-# <= 2 bits) times an e4m3 scale (<= 4 bits) is exact in f16 (product uses
-# <= 6 significand bits, range [2^-10, 2688] within f16 normals), so
+# <= 3 bits; e0m3 reaches 7) times an e4m3 scale (<= 4 bits) is exact in f16
+# (product uses <= 7 significand bits, range [2^-10, 3136] within f16
+# normals), so
 # mul.rn.f16x2 introduces no rounding and cvt.rn.satfinite.e4m3x2.f16x2 is
 # the same single RTNE rounding the fp32 path performs -- bit-identical by
 # construction, while skipping the fp8->fp32->mul->fp32->fp8 chain and its
@@ -560,10 +569,10 @@ def _gemm1_fused(
             if H2:
                 b8g = tl.reshape(
                     tl.broadcast_to(sg[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
-                )
+                ).to(tl.uint8)
                 b8u = tl.reshape(
                     tl.broadcast_to(su[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
-                )
+                ).to(tl.uint8)
                 l1, h1 = _decode_prmt_h2(pg, b8g)
                 l2, h2_ = _decode_prmt_h2(pu, b8u)
                 wg = tl.interleave(l1, h1)
@@ -672,7 +681,7 @@ def _gemm2_fused(
             if H2:
                 sf8 = tl.reshape(
                     tl.broadcast_to(sfb[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
-                )
+                ).to(tl.uint8)
                 lo, hi = _decode_prmt_h2(packed, sf8)
             else:
                 flag = ((sfb.to(tl.int32) >> 7) & 1).to(tl.uint8)
