@@ -180,7 +180,8 @@ def test_w4a8_paths_bit_exact_and_accurate(T):
     ref = torch.zeros(T, H, dtype=torch.float32, device=DEV)
     for t in range(T):
         for j in range(TOPK):
-            e = int(ids[t, j])  # ids are in [0, E) here; -1 padding is
+            e = int(ids[t, j])  # in [0, E) here; -1 padding is exercised by
+            # the T=64..4096 prod-shape cases (ids outside top 6 of 512 become -1)
             g = x[t].float() @ w13f[e, :I].t()
             u = x[t].float() @ w13f[e, I:].t()
             act = (g * torch.sigmoid(g)) * u
