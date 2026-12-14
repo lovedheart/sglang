@@ -74,7 +74,12 @@ def fused_experts_none_to_sm12x_w5a8(
     quant_info: Sm12xW5A8MoeQuantInfo,
     runner_config: MoeRunnerConfig,
 ) -> StandardCombineInput:
-    from sglang.kernels.ops.moe.sm12x_w5a8_moe import w5a8_group_prep, w5a8_moe_grouped
+    from sglang.kernels.ops.moe.sm12x_w5a8_moe import (
+        act_quant_scatter,
+        silu_mul_quant,
+        w5a8_group_prep,
+        w5a8_moe_grouped,
+    )
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
     cfg = runner_config
@@ -118,18 +123,14 @@ def fused_experts_none_to_sm12x_w5a8(
             f"padded row count {tpad} exceeds the 16-bit row0 field of the "
             f"tile map; chunk the batch (topk {topk} x {t} tokens)."
         )
-    # slot -> sorted row, in flat (token, k) order; slot // topk is its token row.
+    # slot -> sorted row, in flat (token, k) order; the combine reuses it.
     slot_row = plan.slot_row.to(torch.int64)
-    tok_rows = torch.arange(topk_ids.numel(), device=dev, dtype=torch.int64) // topk
 
-    # GEMM1 on the expert-sorted stream: gather rows first so the kernel reads
-    # contiguous bucket-padded A (one physical row per (token,k) slot). Rows no
+    # GEMM1 on the expert-sorted stream: quantize each token row and write it
+    # straight into its sorted row, so the GEMM reads contiguous bucket-padded A
+    # (one physical row per (token,k) slot) with no separate gather. Rows no
     # slot claims stay zero, which the kernel turns into zero outputs.
-    a_u8, a_s = _quant_e4m3_rows(hidden.float())
-    a_buf = torch.zeros(tpad, h, dtype=torch.uint8, device=dev)
-    as_buf = torch.zeros(tpad, h // 128, dtype=torch.float32, device=dev)
-    a_buf[slot_row] = a_u8[tok_rows]
-    as_buf[slot_row] = a_s[tok_rows]
+    a_buf, as_buf = act_quant_scatter(hidden, plan.slot_row, tpad, topk)
 
     c1 = torch.zeros(tpad, n13, dtype=torch.bfloat16, device=dev)
     # KS=1: the kernel never touches WSP/CNT then (ops contract).
@@ -147,19 +148,18 @@ def fused_experts_none_to_sm12x_w5a8(
         1,
     )
 
-    inter = torch.nn.functional.silu(c1[:, :i].float()) * c1[:, i:].float()
-    a2_u8, a2_s = _quant_e4m3_rows(inter)
-
-    # Fold the router weight into gemm2's activation scale rather than into the
+    # SwiGLU, the e4m3 requant and the router weight in one launch over the
+    # sorted stream. The weight rides gemm2's activation scale rather than the
     # combine: the GEMM output is linear in a_s, so weighting here costs one
     # multiply per (row, group) instead of an elementwise multiply over an
     # [n, H] fp32 temporary. Padding rows carry weight 0, so they stay inert.
+    a2_u8, a2_s = silu_mul_quant(c1, plan.sorted_weights, i)
     c2 = torch.zeros(tpad, h, dtype=torch.bfloat16, device=dev)
     w5a8_moe_grouped(
         a2_u8,
         quant_info.w2,
         c2,
-        a2_s * plan.sorted_weights.unsqueeze(-1),
+        a2_s,
         quant_info.w2_e8,
         plan.map,
         h,

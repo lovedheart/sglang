@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -17,7 +18,9 @@ if not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12,
     pytest.skip("W5A8 cubin is sm_120a", allow_module_level=True)
 
 from sglang.kernels.ops.moe.sm12x_w5a8_moe import (
+    act_quant_scatter,
     is_sm12x_w5a8_available,
+    silu_mul_quant,
     w5a8_gemm,
     w5a8_group_prep,
     w5a8_moe_grouped,
@@ -250,6 +253,88 @@ class TestGrouped:
         assert C[~vm].abs().sum().item() == 0.0
 
 
+class TestActivationKernels:
+    """The fused activation kernels replace plain torch ops, so they must return
+    *bit-identical* codes and scales: the scale is fp32 and the GEMM multiplies
+    every output row by it, so a one-ulp difference there is a real (if tiny)
+    change to each downstream value, and the runner's bit-exact-repeat promise
+    is stated at bit level, not at tolerance level."""
+
+    @staticmethod
+    def _stress(rows, cols, seed, dtype=torch.bfloat16):
+        """Row amplitudes spread over 1e-9 .. 1e4, plus all-zero, saturating and
+        subnormal rows: the quantizer's amax/448 path is where a different
+        rounding would first show up."""
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        scale = torch.pow(10.0, torch.rand(rows, generator=g) * 13 - 9)[:, None]
+        x = (torch.randn(rows, cols, generator=g, dtype=torch.float32) * scale).to(
+            dtype
+        )
+        if rows > 2:
+            x[0] = 0.0
+            x[1] = 1e4
+            x[2] = 1e-9
+        return x.cuda()
+
+    def test_act_quant_scatter_matches_torch(self):
+        """Quantize-and-write-into-the-sorted-row must equal quantizing the
+        tokens and gathering them, code for code and scale for scale."""
+        for seed, (tokens, topk, h, dt) in enumerate(
+            [
+                (1, 1, 256, torch.bfloat16),
+                (1, 8, 256, torch.bfloat16),
+                (4, 8, 256, torch.bfloat16),
+                (33, 4, 128, torch.bfloat16),
+                (2048, 8, 2048, torch.float32),
+            ]
+        ):
+            # The last case is big and full-mantissa on purpose: Triton's "/" on
+            # two fp32 tensors is div.full (~1 ulp), and its error only crosses
+            # an e4m3 boundary once every few million codes -- and never at all
+            # on bf16-sourced activations, whose 8-bit mantissas quantize
+            # identically either way. Measured: 0 diffs over 4.7e7 bf16-derived
+            # codes, so only fp32 inputs of this size can see the difference.
+            hidden = self._stress(tokens, h, seed + 100, dt)
+            g = torch.Generator(device="cpu").manual_seed(seed + 200)
+            ids = (
+                torch.randint(0, 16, (tokens, topk), generator=g).cuda().to(torch.int32)
+            )
+            weights = (
+                torch.rand(ids.shape, generator=g).cuda().float()
+            )  # not softmaxed; the kernel never reads the values
+            plan = w5a8_group_prep(ids, weights, 16)
+            tpad = plan.row_count
+            slot_row = plan.slot_row.to(torch.int64)
+            tok = torch.arange(ids.numel(), device="cuda", dtype=torch.int64) // topk
+            a_u8, a_s = _quant_e4m3_rows(hidden.float())
+            ref_q = torch.zeros(tpad, h, dtype=torch.uint8, device="cuda")
+            ref_s = torch.zeros(tpad, h // 128, dtype=torch.float32, device="cuda")
+            ref_q[slot_row] = a_u8[tok]
+            ref_s[slot_row] = a_s[tok]
+            q, s = act_quant_scatter(hidden, plan.slot_row, tpad, topk)
+            assert torch.equal(q, ref_q), f"codes differ at tokens={tokens}"
+            assert torch.equal(s, ref_s), f"scales differ at tokens={tokens}"
+
+    def test_silu_mul_quant_matches_torch(self):
+        """SwiGLU + e4m3 requant + router weight folded into the scale, against
+        silu, the fp32 multiply, _quant_e4m3_rows and the scale multiply. Zero
+        weights (padding rows) and a zero input row are part of the case: they
+        are where a clamp or a NaN could hide."""
+        for seed, (rows, i) in enumerate(
+            [(16, 256), (528, 128), (33, 640), (1, 256), (257, 128)]
+        ):
+            c1 = self._stress(rows, 2 * i, seed + 300)
+            g = torch.Generator(device="cpu").manual_seed(seed + 400)
+            w = torch.rand(rows, generator=g).float().cuda()
+            w[: max(1, rows // 4)] = 0.0
+            inter = F.silu(c1[:, :i].float()) * c1[:, i:].float()
+            ref_q, ref_s = _quant_e4m3_rows(inter)
+            ref_s = ref_s * w.unsqueeze(-1)
+            q, s = silu_mul_quant(c1, w, i)
+            assert torch.equal(q, ref_q), f"codes differ at rows={rows}"
+            assert torch.equal(s, ref_s), f"scales differ at rows={rows}"
+
+
 class TestRunner:
     """The sm12x_mxfp5 fused MoE runner (moe_runner/sm12x_mxfp5.py), which owns
     its activation quantization, tile map consumption and top-k combine. The
@@ -355,6 +440,68 @@ class TestRunner:
         out = fused_experts_none_to_sm12x_w5a8(dispatch, quant_info, cfg).hidden_states
         rel = _rel_l2(out.double(), ref)
         assert rel <= self.REL_TOL, rel
+
+    def test_runner_output_matches_unfused_activations(self):
+        """The fused activation kernels must leave the layer bit-identical, so
+        compare the runner against the same layer written with plain torch ops:
+        quantize the tokens, gather them into the sorted stream, SwiGLU, requant,
+        and fold the router weight into gemm2's activation scale by hand."""
+        dispatch, quant_info, cfg, _ = self._case(seed=41)
+        fused = fused_experts_none_to_sm12x_w5a8(
+            dispatch, quant_info, cfg
+        ).hidden_states
+
+        ids = dispatch.topk_output.topk_ids
+        weights = dispatch.topk_output.topk_weights
+        hidden = dispatch.hidden_states
+        t, h = hidden.shape
+        topk = ids.shape[1]
+        n13 = quant_info.w13.shape[1]
+        i = n13 // 2
+        plan = w5a8_group_prep(ids, weights, cfg.num_experts)
+        tpad = plan.row_count
+        slot_row = plan.slot_row.to(torch.int64)
+        tok = torch.arange(ids.numel(), device="cuda", dtype=torch.int64) // topk
+
+        a_u8, a_s = _quant_e4m3_rows(hidden.float())
+        a_buf = torch.zeros(tpad, h, dtype=torch.uint8, device="cuda")
+        as_buf = torch.zeros(tpad, h // 128, dtype=torch.float32, device="cuda")
+        a_buf[slot_row] = a_u8[tok]
+        as_buf[slot_row] = a_s[tok]
+        c1 = torch.zeros(tpad, n13, dtype=torch.bfloat16, device="cuda")
+        w5a8_moe_grouped(
+            a_buf,
+            quant_info.w13,
+            c1,
+            as_buf,
+            quant_info.w13_e8,
+            plan.map,
+            n13,
+            h,
+            None,
+            None,
+            1,
+        )
+        inter = F.silu(c1[:, :i].float()) * c1[:, i:].float()
+        a2_u8, a2_s = _quant_e4m3_rows(inter)
+        c2 = torch.zeros(tpad, h, dtype=torch.bfloat16, device="cuda")
+        w5a8_moe_grouped(
+            a2_u8,
+            quant_info.w2,
+            c2,
+            a2_s * plan.sorted_weights.unsqueeze(-1),
+            quant_info.w2_e8,
+            plan.map,
+            h,
+            i,
+            None,
+            None,
+            1,
+        )
+        ref = (
+            c2[slot_row].view(t, topk, h).sum(1, dtype=torch.float32).to(torch.bfloat16)
+        )
+        assert torch.equal(fused.view(torch.uint8), ref.view(torch.uint8))
 
     def test_runner_output_is_bitwise_repeatable(self):
         """Greedy serving needs the same logits for the same batch. Combining by

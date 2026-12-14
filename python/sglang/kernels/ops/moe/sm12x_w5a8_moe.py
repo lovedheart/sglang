@@ -6,6 +6,7 @@ import msgspec
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra import libdevice
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
@@ -483,3 +484,148 @@ def w5a8_group_prep(
         tiles_cap=tiles_cap,
         row_count=tpad,
     )
+
+
+# ---------------------------------------------------------------------------
+# Activation quantization, fused with the surrounding per-row bookkeeping.
+#
+# Both kernels below reproduce ``sm12x_mxfp5._quant_e4m3_rows`` bit for bit:
+# e4m3 with an fp32 scale per 1x128 group, ``s = (amax / 448)`` clamped to
+# 1e-12 (the clamp is on the SCALE, not on amax -- clamping amax first gives a
+# different scale, 1e-12/448, for a near-zero group). The reductions are max
+# and division only, so they are order- and implementation-independent: same
+# inputs, same codes, same scales. The point is purely to drop launches: the
+# decode layer spends more on its ~10 tiny torch ops than on both GEMMs.
+# ---------------------------------------------------------------------------
+
+# tl.constexpr so the @triton.jit kernels below can read them.
+_E4M3_MAX = tl.constexpr(448.0)
+_MIN_ACT_SCALE = tl.constexpr(1e-12)
+
+
+@triton.jit
+def _act_quant_scatter_kernel(
+    HID,  # [t, h] bf16 activations, one row per token
+    SLOT_ROW,  # [n] int32: flat slot -> its row in the sorted stream
+    Q,  # [rows, h] uint8 out: e4m3 codes at the sorted row
+    S,  # [rows, h // 128] fp32 out: scale of that row's group
+    h: tl.constexpr,
+    topk: tl.constexpr,
+    n,
+    BS: tl.constexpr,
+):
+    sb = tl.program_id(0) * BS
+    gb = tl.program_id(1)
+    slots = sb + tl.arange(0, BS)
+    m = slots < n
+    row = tl.load(SLOT_ROW + slots, mask=m, other=0)
+    tok = slots // topk  # flat slot (token, k) -> token row
+    cols = gb * 128 + tl.arange(0, 128)
+    x = tl.load(
+        HID + tok[:, None].to(tl.int64) * h + cols[None, :],
+        mask=m[:, None],
+        other=0.0,
+    ).to(tl.float32)
+    # Plain "/": for an fp32 tensor over a constant Triton emits div.rn, which
+    # is what torch's ``amax / 448`` does. tl.math.div_rn would NOT work here --
+    # a tl.constexpr divisor promotes the whole division to fp64, and the
+    # double-then-round result differs from torch's on ~4% of groups.
+    amax = tl.max(tl.abs(x), 1)
+    s = tl.maximum(amax / _E4M3_MAX, _MIN_ACT_SCALE)
+    # The buffer is uint8, so the e4m3 code needs the fp8 cast first and a
+    # bitcast after; casting fp32 straight to uint8 would truncate the value.
+    # div_rn for the tensor divisor: Triton's "/" on two fp32 tensors is
+    # div.full (~1 ulp), which lands on the wrong side of an e4m3 rounding
+    # boundary for a few codes per million.
+    q = tl.math.div_rn(x, s[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    tl.store(Q + row[:, None].to(tl.int64) * h + cols[None, :], q, mask=m[:, None])
+    tl.store(S + row.to(tl.int64) * (h // 128) + gb, s, mask=m)
+
+
+@debug_kernel_api
+def act_quant_scatter(
+    hidden_states: torch.Tensor,
+    slot_row: torch.Tensor,
+    rows: int,
+    topk: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize each token row to e4m3 and write it straight into the sorted
+    stream, replacing ``_quant_e4m3_rows`` plus the two ``[slot_row]`` gathers.
+
+    ``slot_row`` is the plan's flat-slot -> sorted-row map (one entry per
+    (token, k) slot, in slot order), ``rows`` the plan's padded row count.
+    Rows no slot claims stay zero -- they must be, because a row inside a
+    *claimed* tile still feeds the GEMM and feeds the activation requant.
+    """
+    h = hidden_states.shape[1]
+    if h % 128:
+        raise ValueError(f"activation quant groups by 128, got hidden size {h}")
+    n = slot_row.shape[0]
+    hidden_states = hidden_states.contiguous()  # the kernel indexes it row-major
+    slot_row = slot_row if slot_row.dtype == torch.int32 else slot_row.to(torch.int32)
+    q = torch.zeros(rows, h, dtype=torch.uint8, device=hidden_states.device)
+    s = torch.zeros(rows, h // 128, dtype=torch.float32, device=hidden_states.device)
+    bs = min(triton.next_power_of_2(max(n, 1)), 32)
+    _act_quant_scatter_kernel[(triton.cdiv(n, bs), h // 128)](
+        hidden_states, slot_row, q, s, h=h, topk=topk, n=n, BS=bs
+    )
+    return q, s
+
+
+@triton.jit
+def _silu_mul_quant_kernel(
+    C1,  # [rows, 2*i] bf16 gemm1 out: gate | up
+    W,  # [rows] fp32 router weight riding on this row (0 on padding rows)
+    Q,  # [rows, i] uint8 out: e4m3 codes of the activated intermediate
+    S,  # [rows, i // 128] fp32 out: scale, already multiplied by W
+    n_rows,
+    i: tl.constexpr,
+    BR: tl.constexpr,
+):
+    rb = tl.program_id(0) * BR
+    gb = tl.program_id(1)
+    rows = rb + tl.arange(0, BR)
+    m = rows < n_rows
+    cols = gb * 128 + tl.arange(0, 128)
+    base = rows[:, None].to(tl.int64) * (2 * i)
+    gate = tl.load(C1 + base + cols[None, :], mask=m[:, None], other=0.0).to(tl.float32)
+    up = tl.load(C1 + base + i + cols[None, :], mask=m[:, None], other=0.0).to(
+        tl.float32
+    )
+    # Bit-identical to F.silu(c1[:, :i].float()) * c1[:, i:].float(), which
+    # pins three things: libdevice.exp (tl.exp lowers to ex2.approx, up to 12
+    # ulp off torch.exp), div_rn for the silu quotient (torch's silu is the
+    # correctly-rounded x / (1 + exp(-x)); x * (1 / d) is not), and plain "/"
+    # for the constant 448 divisor (div_rn with a constexpr promotes to fp64).
+    y = tl.math.div_rn(gate, 1.0 + libdevice.exp(-gate)) * up
+    s = tl.maximum(tl.max(tl.abs(y), 1) / _E4M3_MAX, _MIN_ACT_SCALE)
+    w = tl.load(W + rows, mask=m, other=0.0)
+    q = tl.math.div_rn(y, s[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
+    tl.store(Q + rows[:, None].to(tl.int64) * i + cols[None, :], q, mask=m[:, None])
+    tl.store(S + rows.to(tl.int64) * (i // 128) + gb, s * w, mask=m)
+
+
+@debug_kernel_api
+def silu_mul_quant(
+    c1: torch.Tensor, weights: torch.Tensor, i: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """SwiGLU + e4m3 quant + router weight, one launch over the sorted stream.
+
+    ``c1`` is gemm1's output, gate and up halves side by side (``i`` columns
+    each); ``weights`` is the plan's per-sorted-row router weight. The weight
+    rides the activation scale (the GEMM is linear in it), so the combine stays
+    a plain sum. Padding rows carry weight 0 and quantize to zero codes, which
+    keeps them inert.
+    """
+    rows, n13 = c1.shape
+    if i % 128 or n13 != 2 * i:
+        raise ValueError(
+            f"expected [rows, 2*{i}] with {i} % 128 == 0, got {tuple(c1.shape)}"
+        )
+    q = torch.empty(rows, i, dtype=torch.uint8, device=c1.device)
+    s = torch.empty(rows, i // 128, dtype=torch.float32, device=c1.device)
+    br = 8
+    _silu_mul_quant_kernel[(triton.cdiv(rows, br), i // 128)](
+        c1, weights, q, s, rows, i=i, BR=br
+    )
+    return q, s
