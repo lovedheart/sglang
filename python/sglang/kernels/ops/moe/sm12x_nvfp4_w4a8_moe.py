@@ -25,8 +25,9 @@ split GEMM2 mode, and the FP8-cache gate change the accumulation split and can
 shift results by a few ulps (each configuration is still deterministic).
 
 Optional build_fp8_cache() pre-decodes FP4 weights to FP8 once; the GEMMs then
-skip the in-loop PRMT decode (bit-identical, ~1.2-1.4x at >=16 tokens/expert;
-skipped below that since the cache doubles streamed weight bytes).
+skip the in-loop PRMT decode (bit-identical, -19% at >=70 tokens/expert with
+the H2 decode; below the 64 tpe gate it is skipped -- the doubled streamed
+fp8 bytes then cost more than the H2 decode they remove).
 """
 
 import os
@@ -81,12 +82,14 @@ _OVERRIDE = None  # bench hook: (block_m, cfg1, cfg2, fused) pins all choices
 # Half-domain fused decode (see _PRMT_ASM_H2): bit-identical by construction
 # and ~1.2x faster uncached on RTX PRO 6000, so it is the default; set
 # SGLANG_SM12X_W4A8_H2DECODE=0 to fall back to the f32 decode chain.
-_USE_DECODE_H2 = os.environ.get("SGLANG_SM12X_W4A8_H2DECODE", "1").lower() not in (
-    "0",
-    "off",
-    "false",
-    "no",
-)
+_H2_FALSY = ("0", "false", "no", "n", "off")
+_h2v = os.environ.get("SGLANG_SM12X_W4A8_H2DECODE", "").strip().lower()
+if _h2v == "":
+    _USE_DECODE_H2 = True
+elif _h2v in _H2_FALSY or _h2v in ("1", "true", "yes", "y", "on"):
+    _USE_DECODE_H2 = _h2v not in _H2_FALSY
+else:
+    raise ValueError(f"SGLANG_SM12X_W4A8_H2DECODE: unrecognized value {_h2v!r}")
 
 
 def _select(num_tokens, top_k, num_experts):
@@ -870,10 +873,21 @@ def run_moe_w4a8(
     assert w2_gs.ndim == 1 and w2_gs.numel() == e, (
         f"w2_gs must be per-expert [E], got {tuple(w2_gs.shape)}"
     )
+    # fp8_cache=(w13_8, w2_8) from build_fp8_cache: bit-identical, no in-loop
+    # decode, but streams 2x the weight bytes. Crossover on RTX PRO 6000 with
+    # the H2 decode: net loss below tpe~60, -19% at tpe=70+ ->
+    # _FPCACHE_MIN_TPE=64. Hoisted above the legality asserts: the fused BN
+    # check must key on the SAME condition the launch uses (stacks= can drop
+    # one cache, making a gate-only BN=256 requirement spuriously reject
+    # h %% 256 != 0 shapes that actually launch with BN=128).
+    w13_8, w2_8 = fp8_cache if fp8_cache is not None else (None, None)
+    _gate = t * topk >= _FPCACHE_MIN_TPE * e
+    fp8w1 = w13_8 is not None and _gate
+    fp8w2 = w2_8 is not None and _gate
     # Tile legality: the K loop and the N grid drop a silent remainder.
     if fused:
         bn2f, bk2f, _, _ = _FUSED2_ENV or (
-            (256, 128, 8, 2) if t * topk >= _FPCACHE_MIN_TPE * e else (128, 128, 4, 2)
+            (256, 128, 8, 2) if fp8w2 else (128, 128, 4, 2)
         )
         assert i % 128 == 0, f"inter {i} not a multiple of fused gemm1 BN 128"
         assert h % _FUSED1_ENV[0] == 0, (
@@ -895,16 +909,6 @@ def run_moe_w4a8(
         if workspace is not None
         else allocate_workspace(t, h, i, e, topk, dev)
     )
-    # fp8_cache=(w13_8, w2_8) from build_fp8_cache: bit-identical, no in-loop
-    # decode, but streams 2x the weight bytes -- only wins once the per-tile
-    # decode tax outweighs the extra traffic. Measured crossover on RTX PRO
-    # 6000 fused path with the H2 decode: net loss below tpe~60 (uncached
-    # decode wins), -19% at tpe=70+; gate default is _FPCACHE_MIN_TPE=64
-    # tokens/expert (re-pinned post-H2; it was 48 for the f32 decode).
-    w13_8, w2_8 = fp8_cache if fp8_cache is not None else (None, None)
-    _gate = t * topk >= _FPCACHE_MIN_TPE * e
-    fp8w1 = w13_8 is not None and _gate
-    fp8w2 = w2_8 is not None and _gate
     global _ONE
     if _ONE is None or _ONE.device != dev:
         _ONE = torch.ones((), dtype=torch.float32, device=dev)

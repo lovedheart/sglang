@@ -89,16 +89,23 @@ def test_decode_h2_matches_f32_random_lanes():
 
 
 def test_decode_h2_matches_f32_exhaustive():
-    """All 256x256 (packed, sf) pairs, enumerated in both index directions
-    so each 32-bit asm word also sees varied packed AND varied sf lanes."""
+    """All 256x256 (packed, sf) pairs, enumerated in both index directions.
+    Every instruction in both asm blocks is byte-lane independent (PRMT
+    selects per byte, the f16x2 cvt/mul act on independent 16-bit halves),
+    so lane pairing cannot drift between elements of a word -- the two
+    directions just keep the (packed-major, sf-major) indexing both covered
+    cheaply."""
     dom = torch.arange(256 * 256, dtype=torch.int32, device=DEV)
     packed = (dom >> 8).to(torch.uint8)
     sf = (dom & 0xFF).to(torch.uint8)
-    assert _bit_exact(packed.repeat(4), sf.repeat(4))
-    assert _bit_exact(sf.repeat(4), packed.repeat(4))
+    assert _bit_exact(packed, sf)
+    assert _bit_exact(sf, packed)
 
 
 def _dequant_e(w_u8, sf, gs):
+    """fp32 dequant of packed NVFP4; assumes POSITIVE scale bytes (< 0x80),
+    which _make_layer guarantees -- the mixfp4 bit7 selector is not modeled
+    here (it is covered by the asm-level domain tests instead)."""
     lo, hi = (w_u8 & 0x0F).long(), (w_u8 >> 4).long()
     mag = torch.stack([E2M1[lo & 7], E2M1[hi & 7]], dim=-1).flatten(-2)
     sgn = torch.stack(
@@ -155,19 +162,25 @@ def test_w4a8_paths_bit_exact_and_accurate(T):
 
     base = run(False)
     assert torch.equal(base, run(False)), "repeat determinism broken"
-    assert torch.equal(base, run(True)), "H2 decode differs from f32 decode"
     assert torch.equal(base, run(False, sw=False)), "swizzled != linear payload"
-    cache = K.build_fp8_cache(w13, w13_sf, w2, w2_sf, sf_swizzled=True)
-    assert torch.equal(base, run(True, cache=cache)), "fp8 cache != uncached"
+    # Gate the cross-path asserts on the features actually being compiled:
+    # the small-tpe case runs the non-fused _w4a8_gemm (no H2 parameter) and
+    # fails the cache gate, so an H2/cache assert there would compare one
+    # binary against itself and could never go red. At T=300 (tpe=150) both
+    # the fused kernels and the gate are live.
+    _, _, _, fused = K._select(T, TOPK, E)
+    if fused:
+        assert torch.equal(base, run(True)), "H2 decode differs from f32 decode"
+    if T * TOPK >= K._FPCACHE_MIN_TPE * E:
+        cache = K.build_fp8_cache(w13, w13_sf, w2, w2_sf, sf_swizzled=True)
+        assert torch.equal(base, run(True, cache=cache)), "fp8 cache != uncached"
 
     w13f = _dequant_e(w13, s13, gs13.view(E, 1, 1))
     w2f = _dequant_e(w2, s2, gs2.view(E, 1, 1))
     ref = torch.zeros(T, H, dtype=torch.float32, device=DEV)
     for t in range(T):
         for j in range(TOPK):
-            e = int(ids[t, j])
-            if e < 0:
-                continue
+            e = int(ids[t, j])  # ids are in [0, E) here; -1 padding is
             g = x[t].float() @ w13f[e, :I].t()
             u = x[t].float() @ w13f[e, I:].t()
             act = (g * torch.sigmoid(g)) * u
