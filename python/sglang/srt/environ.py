@@ -1838,7 +1838,7 @@ class Envs:
     # in-loop FP4 decode tax is only ~30% at gate+ sizes.  Opt in per
     # deployment when the VRAM is there: "both" decodes both expert
     # stacks (-23% prefill at tokens/expert=80 on RTX PRO 6000); "w13"
-    # caches gate|up only (2/3 the bytes for ~40% of the win).  Only
+    # caches gate|up only (2/3 the bytes for ~38% of the win).  Only
     # engaged when the W4A8 arm runs and the tokens/expert gate (>= 64)
     # passes.
     SGLANG_SM12X_W4A8_FPCACHE_MODE = EnvStr("off")
