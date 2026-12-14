@@ -68,7 +68,7 @@ _FUSED2_ENV = _cfg("SGLANG_SM12X_W4A8_FUSED2")  # BN, BK, warps, stages
 # Cache gate re-tuned on RTX PRO 6000 fused path (T=2048 tpe=40 neutral,
 # T=4096 tpe=80 -29%): below 48 the doubled streamed fp8 bytes still cost
 # more than the decode they remove.
-_FPCACHE_MIN_TPE = float(os.environ.get("SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE", "48"))
+_FPCACHE_MIN_TPE = float(os.environ.get("SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE", "64"))
 _SMALL = (32, (256, 128, 8, 3), (128, 128, 4, 3), False)
 _LARGE = (64, (256, 128, 8, 3), (128, 64, 4, 2), True)
 _TPE_SPLIT = 32.0
@@ -917,8 +917,9 @@ def run_moe_w4a8(
     # fp8_cache=(w13_8, w2_8) from build_fp8_cache: bit-identical, no in-loop
     # decode, but streams 2x the weight bytes -- only wins once the per-tile
     # decode tax outweighs the extra traffic. Measured crossover on RTX PRO
-    # 6000 fused path: neutral at tpe=40 (T=2048), -29% at tpe=80 (T=4096);
-    # gate default is _FPCACHE_MIN_TPE=48 tokens/expert.
+    # 6000 fused path with the H2 decode: net loss below tpe~60 (uncached
+    # decode wins), -19% at tpe=70+; gate default is _FPCACHE_MIN_TPE=64
+    # tokens/expert (re-pinned post-H2; it was 48 for the f32 decode).
     w13_8, w2_8 = fp8_cache if fp8_cache is not None else (None, None)
     _gate = t * topk >= _FPCACHE_MIN_TPE * e
     fp8w1 = w13_8 is not None and _gate
