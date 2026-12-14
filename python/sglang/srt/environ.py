@@ -1799,8 +1799,9 @@ class Envs:
     # "both" decodes both expert stacks per weight set (3*E*I*H bytes per
     # MoE layer, 2x the packed FP4 weights); "w13" caches gate|up only
     # (2/3 the bytes for most of the win); "off" keeps the in-loop FP4
-    # decode (~1.7x prefill latency, zero extra memory). Only engaged when
-    # the W4A8 arm runs and the tokens/expert gate (>= 64) passes.
+    # decode (zero extra memory; ~30% higher prefill latency at gate+
+    # sizes on RTX PRO 6000 post-H2). Only engaged when the W4A8 arm
+    # runs and the tokens/expert gate (>= 64) passes.
     SGLANG_SM12X_W4A8_FPCACHE_MODE = EnvStr("both")
     # With --moe-runner-backend sm12x_nvfp4_bf16 and MXFP6-quantized weights
     # on the layer, route batches of at least this many tokens through the
