@@ -75,6 +75,10 @@ _TPE_SPLIT = 32.0
 
 
 _OVERRIDE = None  # bench hook: (block_m, cfg1, cfg2, fused) pins all choices
+# Half-domain fused decode (see _PRMT_ASM_H2): bit-identical by construction
+# and ~1.2x faster uncached on RTX PRO 6000, so it is the default; set
+# SGLANG_SM12X_W4A8_H2DECODE=0 to fall back to the f32 decode chain.
+_USE_DECODE_H2 = os.environ.get("SGLANG_SM12X_W4A8_H2DECODE", "1") != "0"
 
 
 def _select(num_tokens, top_k, num_experts):
@@ -189,6 +193,93 @@ def _decode_prmt(packed, flag):
         asm=_PRMT_ASM,
         constraints="=r,=r,r,r",
         args=[packed, flag],
+        dtype=(tl.float8e4nv, tl.float8e4nv),
+        is_pure=True,
+        pack=4,
+    )
+
+
+# Fused decode+scale in the f16 domain. The e2m1/e0m3 magnitudes (significand
+# <= 2 bits) times an e4m3 scale (<= 4 bits) is exact in f16 (product uses
+# <= 6 significand bits, range [2^-10, 2688] within f16 normals), so
+# mul.rn.f16x2 introduces no rounding and cvt.rn.satfinite.e4m3x2.f16x2 is
+# the same single RTNE rounding the fp32 path performs -- bit-identical by
+# construction, while skipping the fp8->fp32->mul->fp32->fp8 chain and its
+# wide f32 register tensors (the decode tax ncu profiles as the ALU-bound
+# majority of the uncached kernels). sfbyte carries the raw scale byte:
+# bit 7 selects the e0m3 table (mixfp4), bits 6:0 are the e4m3 scale.
+_PRMT_ASM_H2 = tl.constexpr("""
+{
+.reg .b32 ta1, ta2, tb1, tb2, x, t1, t2, t3, sel, fm, ma, mb, g, mlo0, mlo1, mhi0, mhi1, sv0, sv1, h0, h1, h2, h3;
+.reg .b16 e0, e1, sf0, sf1, p0, p1, p2, p3;
+mov.b32 ta1, 0x3C383000;
+mov.b32 ta2, 0x4C484440;
+mov.b32 tb1, 0x44403800;
+mov.b32 tb2, 0x4E4C4A48;
+and.b32 fm, $3, 0x80808080;
+shr.b32 fm, fm, 7;
+mul.lo.u32 fm, fm, 255;
+and.b32 x, $2, 0x07070707;
+shr.b32 t1, x, 4;
+shr.b32 t2, x, 8;
+shr.b32 t3, x, 12;
+or.b32 sel, x, t1;
+or.b32 t2, t2, t3;
+and.b32 sel, sel, 0x00FF;
+and.b32 t2, t2, 0xFF00;
+or.b32 sel, sel, t2;
+prmt.b32 ma, ta1, ta2, sel;
+prmt.b32 mb, tb1, tb2, sel;
+lop3.b32 g, ma, mb, fm, 0xD8;
+shl.b32 t1, $2, 4;
+and.b32 t1, t1, 0x80808080;
+or.b32 g, g, t1;
+mov.b32 {e0, e1}, g;
+cvt.rn.f16x2.e4m3x2 mlo0, e0;
+cvt.rn.f16x2.e4m3x2 mlo1, e1;
+shr.b32 x, $2, 4;
+and.b32 x, x, 0x07070707;
+shr.b32 t1, x, 4;
+shr.b32 t2, x, 8;
+shr.b32 t3, x, 12;
+or.b32 sel, x, t1;
+or.b32 t2, t2, t3;
+and.b32 sel, sel, 0x00FF;
+and.b32 t2, t2, 0xFF00;
+or.b32 sel, sel, t2;
+prmt.b32 ma, ta1, ta2, sel;
+prmt.b32 mb, tb1, tb2, sel;
+lop3.b32 g, ma, mb, fm, 0xD8;
+and.b32 t1, $2, 0x80808080;
+or.b32 g, g, t1;
+mov.b32 {e0, e1}, g;
+cvt.rn.f16x2.e4m3x2 mhi0, e0;
+cvt.rn.f16x2.e4m3x2 mhi1, e1;
+and.b32 x, $3, 0x7F7F7F7F;
+mov.b32 {sf0, sf1}, x;
+cvt.rn.f16x2.e4m3x2 sv0, sf0;
+cvt.rn.f16x2.e4m3x2 sv1, sf1;
+mul.rn.f16x2 h0, mlo0, sv0;
+mul.rn.f16x2 h1, mlo1, sv1;
+cvt.rn.satfinite.e4m3x2.f16x2 p0, h0;
+cvt.rn.satfinite.e4m3x2.f16x2 p1, h1;
+mov.b32 $0, {p0, p1};
+mul.rn.f16x2 h2, mhi0, sv0;
+mul.rn.f16x2 h3, mhi1, sv1;
+cvt.rn.satfinite.e4m3x2.f16x2 p2, h2;
+cvt.rn.satfinite.e4m3x2.f16x2 p3, h3;
+mov.b32 $1, {p2, p3};
+}""")
+
+
+@triton.jit
+def _decode_prmt_h2(packed, sfbyte):
+    """(lo, hi) scaled fp8 per nibble: PRMT magnitude table -> f16 -> HMUL2
+    (exact) -> satfinite e4m3. Bit-identical to _decode_prmt + fp32 scale."""
+    return tl.inline_asm_elementwise(
+        asm=_PRMT_ASM_H2,
+        constraints="=r,=r,r,r",
+        args=[packed, sfbyte],
         dtype=(tl.float8e4nv, tl.float8e4nv),
         is_pure=True,
         pack=4,
@@ -423,6 +514,7 @@ def _gemm1_fused(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    H2: tl.constexpr,
 ):
     """Gate+up in one tile (cols n and I+n), silu*up epilogue, per-128-col fp8 quant."""
     pid = tl.program_id(0)
@@ -465,30 +557,42 @@ def _gemm1_fused(
                 su = tl.load(
                     sf_ptr + (e * NI + I_ + ns[:, None]) * (K // 16) + sfo[None, :]
                 )
-            fg = ((sg.to(tl.int32) >> 7) & 1).to(tl.uint8)
-            fu = ((su.to(tl.int32) >> 7) & 1).to(tl.uint8)
-            vg = (sg & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            vu = (su & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            f8g = tl.reshape(
-                tl.broadcast_to(fg[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
-            )
-            f8u = tl.reshape(
-                tl.broadcast_to(fu[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
-            )
-            s8g = tl.reshape(
-                tl.broadcast_to(vg[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
-            )
-            s8u = tl.reshape(
-                tl.broadcast_to(vu[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
-            )
-            lg, hg = _decode_prmt(pg, f8g)
-            lu, hu = _decode_prmt(pu, f8u)
-            lg = (lg.to(tl.float32) * s8g).to(tl.float8e4nv)
-            hg = (hg.to(tl.float32) * s8g).to(tl.float8e4nv)
-            lu = (lu.to(tl.float32) * s8u).to(tl.float8e4nv)
-            hu = (hu.to(tl.float32) * s8u).to(tl.float8e4nv)
-            wg = tl.interleave(lg, hg)
-            wu = tl.interleave(lu, hu)
+            if H2:
+                b8g = tl.reshape(
+                    tl.broadcast_to(sg[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
+                )
+                b8u = tl.reshape(
+                    tl.broadcast_to(su[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
+                )
+                l1, h1 = _decode_prmt_h2(pg, b8g)
+                l2, h2_ = _decode_prmt_h2(pu, b8u)
+                wg = tl.interleave(l1, h1)
+                wu = tl.interleave(l2, h2_)
+            else:
+                fg = ((sg.to(tl.int32) >> 7) & 1).to(tl.uint8)
+                fu = ((su.to(tl.int32) >> 7) & 1).to(tl.uint8)
+                vg = (sg & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+                vu = (su & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+                f8g = tl.reshape(
+                    tl.broadcast_to(fg[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
+                )
+                f8u = tl.reshape(
+                    tl.broadcast_to(fu[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
+                )
+                s8g = tl.reshape(
+                    tl.broadcast_to(vg[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
+                )
+                s8u = tl.reshape(
+                    tl.broadcast_to(vu[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
+                )
+                lg, hg = _decode_prmt(pg, f8g)
+                lu, hu = _decode_prmt(pu, f8u)
+                lg = (lg.to(tl.float32) * s8g).to(tl.float8e4nv)
+                hg = (hg.to(tl.float32) * s8g).to(tl.float8e4nv)
+                lu = (lu.to(tl.float32) * s8u).to(tl.float8e4nv)
+                hu = (hu.to(tl.float32) * s8u).to(tl.float8e4nv)
+                wg = tl.interleave(lg, hg)
+                wu = tl.interleave(lu, hu)
         accg = tl.dot(a, tl.trans(wg), accg)
         accu = tl.dot(a, tl.trans(wu), accu)
     a_s = tl.load(a_s_ptr + tok, mask=valid, other=0.0)
@@ -529,6 +633,7 @@ def _gemm2_fused(
     BM: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    H2: tl.constexpr,
 ):
     """Down GEMM, per-K-block row scale inside the k-loop, sid-keyed partials
     consumed by _combine (deterministic; see finalize note at top of file)."""
@@ -564,17 +669,23 @@ def _gemm2_fused(
                 )
             else:
                 sfb = tl.load(sf_ptr + (e * N + ns[:, None]) * (K // 16) + sfo[None, :])
-            flag = ((sfb.to(tl.int32) >> 7) & 1).to(tl.uint8)
-            sfv = (sfb & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
-            sf8 = tl.reshape(
-                tl.broadcast_to(sfv[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
-            )
-            f8 = tl.reshape(
-                tl.broadcast_to(flag[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
-            )
-            lo, hi = _decode_prmt(packed, f8)
-            lo = (lo.to(tl.float32) * sf8).to(tl.float8e4nv)
-            hi = (hi.to(tl.float32) * sf8).to(tl.float8e4nv)
+            if H2:
+                sf8 = tl.reshape(
+                    tl.broadcast_to(sfb[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
+                )
+                lo, hi = _decode_prmt_h2(packed, sf8)
+            else:
+                flag = ((sfb.to(tl.int32) >> 7) & 1).to(tl.uint8)
+                sfv = (sfb & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+                sf8 = tl.reshape(
+                    tl.broadcast_to(sfv[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
+                )
+                f8 = tl.reshape(
+                    tl.broadcast_to(flag[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
+                )
+                lo, hi = _decode_prmt(packed, f8)
+                lo = (lo.to(tl.float32) * sf8).to(tl.float8e4nv)
+                hi = (hi.to(tl.float32) * sf8).to(tl.float8e4nv)
             w8 = tl.interleave(lo, hi)
         acc += tl.dot(a, tl.trans(w8)) * s_kb[:, None]
     acc = acc * tl.load(gs_ptr + e)
@@ -816,6 +927,10 @@ def run_moe_w4a8(
     if _ONE is None or _ONE.device != dev:
         _ONE = torch.ones((), dtype=torch.float32, device=dev)
 
+    # Half-domain fused decode only applies where the FP4 nibbles are
+    # decoded in-loop; cached stacks go straight to the dot.
+    h21 = _USE_DECODE_H2 and not fp8w1
+    h22 = _USE_DECODE_H2 and not fp8w2
     x8, x_s = ws["a8"], ws["a_s"]
     _row_quant[(t,)](
         hidden_states,
@@ -876,6 +991,7 @@ def run_moe_w4a8(
             BM=bm,
             BN=128,
             BK=bkf1,
+            H2=h21,
             num_warps=nwf1,
             num_stages=nsf1,
         )
@@ -904,6 +1020,7 @@ def run_moe_w4a8(
             BM=bm,
             BN=bn2f,
             BK=bk2f,
+            H2=h22,
             num_warps=nw2f,
             num_stages=ns2f,
         )
