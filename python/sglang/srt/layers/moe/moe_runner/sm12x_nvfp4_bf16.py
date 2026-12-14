@@ -316,9 +316,13 @@ def _w4a8_fp8_cache(quant_info, npair: int, e: int):
         build_fp8_cache,
     )
 
+    mode = envs.SGLANG_SM12X_W4A8_FPCACHE_MODE.get().strip().lower()
+    if mode in ("0", "off", "none"):
+        return None
     if npair < _FPCACHE_MIN_TPE * e:
         return None
-    key = (quant_info.w13.data_ptr(), quant_info.w2.data_ptr())
+    stacks = ("w13",) if mode == "w13" else ("w13", "w2")
+    key = (quant_info.w13.data_ptr(), quant_info.w2.data_ptr(), stacks)
     hit = _W4A8_FPCACHE.get(key)
     if hit is None and torch.cuda.is_current_stream_capturing():
         return None
@@ -329,6 +333,7 @@ def _w4a8_fp8_cache(quant_info, npair: int, e: int):
             quant_info.w2,
             quant_info.w2_sf,
             sf_swizzled=True,
+            stacks=stacks,
         )
         # (src_w13, src_w2, fp8_w13, fp8_w2): the source refs pin the storage
         # the data_ptr key refers to, so a key hit always means "same tensors".
@@ -336,7 +341,7 @@ def _w4a8_fp8_cache(quant_info, npair: int, e: int):
         _W4A8_FPCACHE[key] = hit
         logger.info(
             "sm12x_nvfp4_bf16 W4A8 arm: built FP8 weight cache (%.2f GB)",
-            sum(t.numel() for t in cache) / 1e9,
+            sum(t.numel() for t in cache if t is not None) / 1e9,
         )
     return hit[2]
 
