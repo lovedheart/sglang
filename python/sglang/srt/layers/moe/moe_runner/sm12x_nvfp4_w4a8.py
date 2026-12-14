@@ -44,12 +44,14 @@ _WORKSPACE_CACHE: dict[tuple, dict] = {}
 # (SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE, default 48), so small-batch calls stay
 # on the fused decode path; large-batch calls (T>=4096 at E=512/topk=10)
 # measure ~1.3-1.7x faster GEMMs. Set SGLANG_SM12X_W4A8_FPCACHE=0 to opt out.
-_FPCACHE = __import__("os").environ.get("SGLANG_SM12X_W4A8_FPCACHE", "1") != "0"
+_FPCACHE = __import__("os").environ.get("SGLANG_SM12X_W4A8_FPCACHE", "1").lower()
+_FPCACHE_OFF = _FPCACHE in ("0", "off", "none")
+_FPCACHE_STACKS = ("w13",) if _FPCACHE == "w13" else ("w13", "w2")
 _FPCACHE_BY_WEIGHT: dict[tuple, tuple] = {}
 
 
 def _fp8_cache(quant_info):
-    key = (quant_info.w13.data_ptr(), quant_info.w2.data_ptr())
+    key = (quant_info.w13.data_ptr(), quant_info.w2.data_ptr(), _FPCACHE_STACKS)
     hit = _FPCACHE_BY_WEIGHT.get(key)
     if hit is None and torch.cuda.is_current_stream_capturing():
         return None  # never allocate the cache inside graph capture
@@ -62,6 +64,7 @@ def _fp8_cache(quant_info):
             quant_info.w2,
             quant_info.w2_sf,
             sf_swizzled=True,
+            stacks=_FPCACHE_STACKS,
         )
         # Source refs pin the storage the data_ptr key names, so a key hit
         # always refers to the same live weight tensors.
@@ -69,7 +72,7 @@ def _fp8_cache(quant_info):
         _FPCACHE_BY_WEIGHT[key] = hit
         logger.info(
             "sm12x_nvfp4_w4a8: built FP8 weight cache (%.2f GB)",
-            sum(t.numel() for t in cache) / 1e9,
+            sum(t.numel() for t in cache if t is not None) / 1e9,
         )
     return hit[2]
 
@@ -172,7 +175,7 @@ def fused_experts_none_to_sm12x_nvfp4_w4a8(
         quant_info.w2_sf,
         quant_info.w2_gs,
         workspace=_workspace(bucket, h, i, e, topk, hidden.device),
-        fp8_cache=_fp8_cache(quant_info) if _FPCACHE else None,
+        fp8_cache=None if _FPCACHE_OFF else _fp8_cache(quant_info),
         sf_swizzled=True,
     )
     return StandardCombineInput(hidden_states=out[:t])
