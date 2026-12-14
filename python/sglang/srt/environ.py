@@ -1761,14 +1761,14 @@ class Envs:
     # in decode; E_rel ~5.6e-2 is ~3x below W4A4's, so the arm is checked
     # before the W4A4 one (accuracy-first when both are enabled).  0
     # (default) disables it.  Large batches also engage the kernel's FP8
-    # weight cache (tokens/expert >= 48), which removes the FP4 decode tax.
+    # weight cache (tokens/expert >= 64), which removes the FP4 decode tax.
     SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS = EnvInt(0)
     # FP8 weight cache for the SM12x W4A8 prefill kernel ("both" default):
     # "both" decodes both expert stacks per weight set (3*E*I*H bytes per
     # MoE layer, 2x the packed FP4 weights); "w13" caches gate|up only
     # (2/3 the bytes for most of the win); "off" keeps the in-loop FP4
     # decode (~1.7x prefill latency, zero extra memory). Only engaged when
-    # the W4A8 arm runs and the tokens/expert gate (>= 48) passes.
+    # the W4A8 arm runs and the tokens/expert gate (>= 64) passes.
     SGLANG_SM12X_W4A8_FPCACHE_MODE = EnvStr("both")
     # With --moe-runner-backend sm12x_nvfp4_bf16 and MXFP6-quantized weights
     # on the layer, route batches of at least this many tokens through the
