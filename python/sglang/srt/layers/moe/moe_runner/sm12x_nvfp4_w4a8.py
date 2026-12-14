@@ -39,14 +39,15 @@ _WORKSPACE_CACHE: dict[tuple, dict] = {}
 
 # Opt-in pre-decoded FP8 weight cache (2x FP4 weight bytes, bit-identical
 # math; ~1.2-1.4x faster GEMMs because the FP4 decode leaves the k-loop).
-# Read directly (not via envs) to keep this untracked WIP off tracked files.
-# Default ON: run_moe_w4a8 gates the cache by tokens-per-expert
-# (SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE, default 64), so small-batch calls stay
-# on the fused decode path; large-batch calls (T>=4096 at E=512/topk=10)
-# measure ~1.3-1.7x faster GEMMs. Set SGLANG_SM12X_W4A8_FPCACHE=0 to opt out.
-_FPCACHE = __import__("os").environ.get("SGLANG_SM12X_W4A8_FPCACHE", "1").lower()
-_FPCACHE_OFF = _FPCACHE in ("0", "off", "none")
-_FPCACHE_STACKS = ("w13",) if _FPCACHE == "w13" else ("w13", "w2")
+# Mode = SGLANG_SM12X_W4A8_FPCACHE_MODE ("both" default; "w13" caches
+# gate|up only; "off" keeps the in-loop decode) -- shared with the bf16
+# runner. run_moe_w4a8 additionally gates the cache by tokens-per-expert
+# (kernel constant _FPCACHE_MIN_TPE=64), so small-batch calls stay on the
+# fused decode path; large-batch calls (T>=4096 at E=512/topk=10) measure
+# ~1.3-1.7x faster GEMMs.
+_FPCACHE_MODE = envs.SGLANG_SM12X_W4A8_FPCACHE_MODE.get().strip().lower()
+_FPCACHE_OFF = _FPCACHE_MODE == "off"
+_FPCACHE_STACKS = ("w13",) if _FPCACHE_MODE == "w13" else ("w13", "w2")
 _FPCACHE_BY_WEIGHT: dict[tuple, tuple] = {}
 
 

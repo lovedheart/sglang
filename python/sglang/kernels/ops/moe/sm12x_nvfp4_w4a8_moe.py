@@ -14,7 +14,7 @@ tables at ~1 instruction per weight (bit-exact vs the previous where-chain for
 flag=0); the scaled product lands on fp8 with a single RTNE rounding (~0.03
 rel error floor) before the fp8 tensor-core dot -- by default via the
 half-domain fused path (exact in f16, see _PRMT_ASM_H2), with an fp32
-multiply chain kept as SGLANG_SM12X_W4A8_H2DECODE=0 fallback.
+multiply chain kept as the test reference (_USE_DECODE_H2).
 
 Finalize is deterministic and CUDA-graph safe: GEMM2 writes one BF16 partial
 per routed pair (sid-indexed, single writer per row) and a fixed-k-order FP32
@@ -30,8 +30,6 @@ the H2 decode; below the 64 tpe gate it is skipped -- the doubled streamed
 fp8 bytes then cost more than the H2 decode they remove).
 """
 
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -39,30 +37,15 @@ import triton.language as tl
 # Fused path: GEMM1 epilogue runs silu*up + per-(row,128-col) fp8 quant,
 # deleting the inter buffer and _act_quant (one launch, ~166 MB less traffic at
 # T4096, per-block scales are more accurate than per-row); it wins at large
-# token counts, so it is picked by _select below. SGLANG_SM12X_W4A8_FUSED=0/1
-# pins it off/on.
-# GEMM1 intermediate dtype. bf16 default: fp8 saves ~36us but doubles the end-to-end
-# quant error (silu acts on rounded gate/up), so fp8 is opt-in for stats-only paths.
-_INTERDT = {"fp8": torch.float8_e4m3fn, "bf16": torch.bfloat16, "f32": torch.float32}
-
-
-# Tile knobs (env-tunable for offline sweeps; numerics-neutral since the K
-# reduction order is fixed). BM is shared by moe_align, both GEMMs and the act
-# requant, so it stays one knob. BN/BK/warps/stages are per-GEMM.
-def _cfg(name):
-    v = os.environ.get(name)
-    return tuple(int(x) for x in v.split(",")) if v else None
-
-
-_BM_ENV = int(os.environ.get("SGLANG_SM12X_W4A8_BM", "0"))  # 0 = auto
-_CFG1_ENV = _cfg("SGLANG_SM12X_W4A8_CFG1")  # GEMM1 BN,BK,warps,stages
-_CFG2_ENV = _cfg("SGLANG_SM12X_W4A8_CFG2")  # GEMM2 BN,BK,warps,stages
-_FUSED_ENV = os.environ.get("SGLANG_SM12X_W4A8_FUSED")
-# Fused-path launch configs. GEMM1 BN stays 128 (a2 scale granularity is one
-# scale per 128 out-cols); GEMM2 BN is free. Unset GEMM2 default auto-shapes
-# for the cached-fp8 path (see run_moe_w4a8).
-_FUSED1_ENV = _cfg("SGLANG_SM12X_W4A8_FUSED1") or (128, 8, 3)  # BK, warps, stages
-_FUSED2_ENV = _cfg("SGLANG_SM12X_W4A8_FUSED2")  # BN, BK, warps, stages
+# token counts, so it is picked by _select below.
+# GEMM1 intermediates are bf16: fp8 saves ~36us but doubles the end-to-end
+# quant error (silu acts on rounded gate/up).
+#
+# Launch configs are code constants (numerics-neutral: the K reduction order
+# is fixed); offline sweeps pin the module-level K._OVERRIDE bench hook
+# instead of env knobs. GEMM1 BN stays 128 (a2 scale granularity is one
+# scale per 128 out-cols); GEMM2 BN is chosen per call (see run_moe_w4a8).
+_FUSED1 = (128, 8, 3)  # fused gemm1: BK, warps, stages
 
 # Regimes keyed by average routed tokens/expert = num_tokens*topk/E (tuned on
 # RTX PRO 5090, E=512 topk=10 H=2560 I=640): at low tpe the small tile cuts
@@ -72,7 +55,7 @@ _FUSED2_ENV = _cfg("SGLANG_SM12X_W4A8_FUSED2")  # BN, BK, warps, stages
 # (T=3072 tpe=60: uncached still wins; T=3584 tpe=70: both-stacks -19%):
 # H2 removed most of the decode tax, so below 64 tokens/expert the doubled
 # streamed fp8 bytes cost more than the decode they remove.
-_FPCACHE_MIN_TPE = float(os.environ.get("SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE", "64"))
+_FPCACHE_MIN_TPE = 64.0  # tokens/expert; see the crossover note above
 _SMALL = (32, (256, 128, 8, 3), (128, 128, 4, 3), False)
 _LARGE = (64, (256, 128, 8, 3), (128, 64, 4, 2), True)
 _TPE_SPLIT = 32.0
@@ -80,17 +63,10 @@ _TPE_SPLIT = 32.0
 
 _OVERRIDE = None  # bench hook: (block_m, cfg1, cfg2, fused) pins all choices
 # Half-domain fused decode (see _PRMT_ASM_H2): bit-identical by construction
-# and ~1.2x faster uncached on RTX PRO 6000, so it is the default; set
-# SGLANG_SM12X_W4A8_H2DECODE=0 to fall back to the f32 decode chain.
-_H2_FALSY = ("0", "false", "no", "n", "off")
-_H2_TRUTHY = ("1", "true", "yes", "y", "on")
-_h2v = os.environ.get("SGLANG_SM12X_W4A8_H2DECODE", "").strip().lower()
-if _h2v == "":
-    _USE_DECODE_H2 = True
-elif _h2v in _H2_FALSY or _h2v in _H2_TRUTHY:
-    _USE_DECODE_H2 = _h2v not in _H2_FALSY
-else:
-    raise ValueError(f"SGLANG_SM12X_W4A8_H2DECODE: unrecognized value {_h2v!r}")
+# (exhaustive asm-level proof) and ~1.2x faster uncached, so it is always on.
+# The flag exists only so the registered test can A/B the f32 reference arm
+# in-process -- same role as _OVERRIDE, not an env knob.
+_USE_DECODE_H2 = True
 
 
 def _select(num_tokens, top_k, num_experts):
@@ -98,17 +74,7 @@ def _select(num_tokens, top_k, num_experts):
     bucket-cached workspace sized at the bucket always covers a smaller call."""
     if _OVERRIDE is not None:
         return _OVERRIDE
-    reg = _SMALL if num_tokens * top_k <= _TPE_SPLIT * num_experts else _LARGE
-    bm, cfg1, cfg2, fused = reg
-    if _BM_ENV > 0:
-        bm = _BM_ENV
-    if _CFG1_ENV is not None:
-        cfg1 = _CFG1_ENV
-    if _CFG2_ENV is not None:
-        cfg2 = _CFG2_ENV
-    if _FUSED_ENV is not None:
-        fused = _FUSED_ENV == "1"
-    return bm, cfg1, cfg2, fused
+    return _SMALL if num_tokens * top_k <= _TPE_SPLIT * num_experts else _LARGE
 
 
 from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
@@ -815,7 +781,7 @@ def allocate_workspace(
         "inter": z(
             cap,
             2 * intermediate_size,
-            dtype=_INTERDT[os.environ.get("SGLANG_SM12X_W4A8_INTER", "bf16")],
+            dtype=torch.bfloat16,
             device=device,
         ),
         "a2": z(cap, intermediate_size, dtype=_FP8, device=device),
@@ -888,18 +854,14 @@ def run_moe_w4a8(
     # Tile legality: the K loop and the N grid drop a silent remainder.
     if fused:
         assert i % 128 == 0, f"inter {i} not a multiple of fused gemm1 BN 128"
-        assert h % _FUSED1_ENV[0] == 0, (
-            f"hidden {h} not a multiple of BK {_FUSED1_ENV[0]}"
-        )
+        assert h % _FUSED1[0] == 0, f"hidden {h} not a multiple of BK {_FUSED1[0]}"
         # Resolve the fused gemm2 cfg ONCE (separate assert-side and
         # launch-side copies can drift -- that drift caused the round-3
         # gate/launch mismatch). BN=256 needs H % 256 == 0 for the column
         # tiles; such H falls back to BN=128 instead of rejecting a perfectly
         # launchable call (default cache build + H=640 used to assert
-        # mid-forward). An explicit SGLANG_SM12X_W4A8_FUSED2 stays strict.
-        cfg2f = _FUSED2_ENV or (
-            (256, 128, 8, 2) if (fp8w2 and h % 256 == 0) else (128, 128, 4, 2)
-        )
+        # mid-forward).
+        cfg2f = (256, 128, 8, 2) if (fp8w2 and h % 256 == 0) else (128, 128, 4, 2)
         bn2f, bk2f, _, _ = cfg2f
         assert bk2f == 128, "fused gemm2 a2_s2 addressing requires BK == 128"
         assert h % bn2f == 0, f"hidden {h} not a multiple of gemm2 BN {bn2f}"
@@ -956,7 +918,7 @@ def run_moe_w4a8(
     if fused:
         nbf = i // 128
         a2s2 = ws["a2_s2"][:rp]
-        bkf1, nwf1, nsf1 = _FUSED1_ENV
+        bkf1, nwf1, nsf1 = _FUSED1
         bn2f, bk2f, nw2f, ns2f = cfg2f
         _gemm1_fused[(tiles * nbf,)](
             x8,
