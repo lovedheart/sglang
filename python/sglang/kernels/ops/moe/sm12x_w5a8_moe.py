@@ -198,7 +198,7 @@ class W5A8GroupPlan(msgspec.Struct):
     """Routing -> expert-sorted launch plan (all buffers graph-capturable)."""
 
     sorted_rows_perm: torch.Tensor  # int32 [tiles_cap*BM]: sorted row -> token row
-    slot_row: torch.Tensor  # int32 [n]: slot -> its sorted row (perm inverse)
+    slot_row: torch.Tensor  # int32 [n]: flat slot -> its row in the sorted stream
     valid_rows: torch.Tensor  # bool [tiles_cap*BM]: real vs bucket-padding row
     sorted_weights: torch.Tensor  # fp32 [tiles_cap*BM]: router weight, pad -> 0
     counts: torch.Tensor  # int64 [E]: assignments per expert
@@ -222,18 +222,20 @@ def w5a8_group_prep(
     0xFFFFFFFF -> CTA exits, sorted weights 0). The caller must pass a
     ``tiles_cap`` that bounds ceil(counts/BM).sum() for every routed batch
     the capture replays on; slots past the real tile count become spares.
-    Act quantization to e4m3 + per-128 fp32 scales happens before this, via
-    ``ops.quantization.per_token_group_quant``; the returned perm/valid mask
-    then scatter those rows (and the router weights) into the sorted stream.
+    Act quantization to e4m3 codes + per-128 fp32 scales happens before this
+    (the fused runner does it in ``moe_runner.sm12x_mxfp5``); the returned
+    perm/valid mask then scatter those rows and the router weights into the
+    sorted stream.
     """
     device = topk_ids.device
     ids = topk_ids.reshape(-1)
     topk = topk_ids.shape[-1]
     n = topk_ids.numel()
     if tiles_cap <= 0:
-        # sum_e ceil(c_e/BM) <= ceil(n/BM) + (experts the batch routes to), and
-        # that count is at most min(E, n): the bucket bounds every routed batch.
-        tiles_cap = (n + BM - 1) // BM + min(E, n)
+        # sum_e ceil(c_e/BM) <= ceil(n/BM) + min(E, n) bounds every routed
+        # batch; max(1, .) keeps an empty batch off the driver's zero-grid
+        # launch error (an all-spare map is a legal no-op, a 0-length one is not).
+        tiles_cap = max((n + BM - 1) // BM + min(E, n), 1)
     tpad = tiles_cap * BM
 
     # bincount() round-trips through the host, which breaks graph capture;

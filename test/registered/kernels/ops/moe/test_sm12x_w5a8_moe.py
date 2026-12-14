@@ -260,8 +260,9 @@ class TestRunner:
     T, E, TOPK, N, K = 64, 16, 8, 512, 256
     # Each GEMM's floor is bf16 output rounding (~1.65e-3), but the SwiGLU
     # intermediate is re-quantized to e4m3, so a near-boundary c1 value flips a
-    # code here and not in the reference: measured 7e-3..1.0e-2 end to end.
-    # Per-GEMM fidelity is TestGrouped's gate; this one rules out wrong operands.
+    # code here and not in the reference: measured 6.6e-3..1.2e-2 across three
+    # seeds at this geometry. Per-GEMM fidelity is TestGrouped's gate; this one
+    # rules out wrong operands.
     REL_TOL = 3e-2
     REPEATS = 10
 
@@ -357,7 +358,9 @@ class TestRunner:
         """Greedy serving needs the same logits for the same batch. Combining by
         accumulating each slot into its token row (index_add_) leaves the fp32
         summation order to atomic arrival, which repeated inputs answered
-        differently (12/30 repeats at T=64 x top-8)."""
+        differently: 21-29 of 30 repeats diverged at this geometry, depending on
+        operand values and on whether the slots were walked in stream or slot
+        order."""
         from sglang.kernels.ops.moe.sm12x_w5a8_moe import is_sm12x_w5a8_available
 
         assert is_sm12x_w5a8_available()
@@ -372,3 +375,23 @@ class TestRunner:
                 dispatch, quant_info, cfg
             ).hidden_states.view(torch.uint8)
             assert torch.equal(out, base), f"repeat {i} diverged"
+
+    def test_runner_output_is_cuda_graph_replay_bit_exact(self):
+        """Decode runs the layer inside a CUDA graph, and the routing path must
+        stay capture-legal: torch.bincount round-trips through the host and
+        aborts capture, which is why the expert counts come from a scatter_add_
+        of ones. Capture must also produce the eager result bit for bit."""
+        dispatch, quant_info, cfg, _ = self._case(seed=11)
+        eager = fused_experts_none_to_sm12x_w5a8(
+            dispatch, quant_info, cfg
+        ).hidden_states
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            replay = fused_experts_none_to_sm12x_w5a8(dispatch, quant_info, cfg)
+            out = replay.hidden_states
+        graph.replay()  # capture records without executing; the pool is garbage until now
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager)
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager)
