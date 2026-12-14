@@ -193,11 +193,18 @@ def _workspace(
     topk: int,
     device: torch.device,
     w4a4: bool = False,
-) -> list[torch.Tensor]:
-    key = (bucket, h, i, n13, e, topk, device, w4a4)
+    w4a8: bool = False,
+) -> list[torch.Tensor] | dict[str, torch.Tensor]:
+    key = (bucket, h, i, n13, e, topk, device, w4a4, w4a8)
     ws = _WORKSPACE_CACHE.get(key)
     if ws is None:
-        if w4a4:
+        if w4a8:
+            from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import (
+                allocate_workspace as allocate_workspace_w4a8,
+            )
+
+            ws = allocate_workspace_w4a8(bucket, h, i, e, topk, device)
+        elif w4a4:
             ws = _w4a4_workspace(bucket, h, i, n13, e, topk, device)
         else:
             ws = allocate_workspace(
@@ -294,6 +301,43 @@ def _pad_rows(x: torch.Tensor, rows: int, dtype: torch.dtype, pad_value: float):
     return out
 
 
+_W4A8_FPCACHE: dict[tuple, tuple] = {}
+
+
+def _w4a8_fp8_cache(quant_info, npair: int, e: int):
+    """FP8 weight cache for the W4A8 arm (sm12x_nvfp4_w4a8_moe.build_fp8_cache):
+    bit-identical pre-decoded weights that remove the in-loop FP4 decode.
+    Only pays off once tokens-per-expert clears the kernel-side gate
+    (SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE, default 48); below it the doubled
+    streamed bytes cost more than the decode they remove, so don't build.
+    Building allocates, so a miss during graph capture returns None."""
+    from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import (
+        _FPCACHE_MIN_TPE,
+        build_fp8_cache,
+    )
+
+    if npair < _FPCACHE_MIN_TPE * e:
+        return None
+    key = (quant_info.w13.data_ptr(), quant_info.w2.data_ptr())
+    hit = _W4A8_FPCACHE.get(key)
+    if hit is None and torch.cuda.is_current_stream_capturing():
+        return None
+    if hit is None:
+        hit = build_fp8_cache(
+            quant_info.w13,
+            quant_info.w13_sf,
+            quant_info.w2,
+            quant_info.w2_sf,
+            sf_swizzled=True,
+        )
+        _W4A8_FPCACHE[key] = hit
+        logger.info(
+            "sm12x_nvfp4_bf16 W4A8 arm: built FP8 weight cache (%.2f GB)",
+            sum(t.numel() for t in hit) / 1e9,
+        )
+    return hit
+
+
 @register_fused_func("none", "sm12x_nvfp4_bf16")
 def fused_experts_none_to_sm12x_nvfp4_bf16(
     dispatch_output: StandardDispatchOutput,
@@ -342,6 +386,50 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
     # kernel, ~1.4x faster than W4A16 here, at the cost of quantizing
     # activations to NVFP4.
     use_w4a4 = w4a4_min > 0 and quant_info.a13_gs is not None and t >= w4a4_min
+    # W4A8 sibling arm (sm12x_nvfp4_w4a8_moe Triton kernel on the canonical
+    # swizzled payload): FP8-e4m3 activations, ~3x faster than W4A16 at
+    # prefill sizes with ~3x lower error than W4A4, so it takes precedence
+    # when both arms are enabled. Needs the tile divisibility of the fused
+    # kernels (I % 128, H % 256); shapes outside that keep W4A4/W4A16.
+    w4a8_min = envs.SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS.get()
+    use_w4a8 = (
+        w4a8_min > 0
+        and t >= w4a8_min
+        and i % 128 == 0
+        and h % 256 == 0
+    )
+    if use_w4a8:
+        from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import run_moe_w4a8
+
+        bucket = t if t > max_tokens else _map_to_bucket(t, max_tokens)
+        if bucket != t:
+            ids = _pad_rows(topk_ids, bucket, torch.int32, float(e))
+            weights = _pad_rows(topk_weights, bucket, torch.float32, 0.0)
+            x = _pad_rows(hidden, bucket, torch.bfloat16, 0.0)
+        else:
+            ids = topk_ids.to(torch.int32)
+            weights = topk_weights.to(torch.float32)
+            x = hidden
+        # Keep the align histogram in range: padded/offload ids (>= E) carry
+        # zero router weight, so clamping them to e-1 changes no output value
+        # (the sid-keyed partials they write are exact zeros).
+        ids = torch.where(ids >= 0, ids.clamp(max=e - 1), ids)
+        ws = _workspace(bucket, h, i, n13, e, topk, hidden.device, w4a8=True)
+        out = run_moe_w4a8(
+            x,
+            ids,
+            weights,
+            quant_info.w13,
+            quant_info.w13_sf,
+            quant_info.w13_gs,
+            quant_info.w2,
+            quant_info.w2_sf,
+            quant_info.w2_gs,
+            workspace=ws,
+            fp8_cache=_w4a8_fp8_cache(quant_info, bucket * topk, e),
+            sf_swizzled=True,
+        )
+        return StandardCombineInput(hidden_states=out[:t])
 
     if t > max_tokens:
         # Above the ladder cap (e.g. an oversized prefill chunk): run at the
