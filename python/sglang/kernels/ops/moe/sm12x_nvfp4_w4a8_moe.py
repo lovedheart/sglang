@@ -83,10 +83,11 @@ _OVERRIDE = None  # bench hook: (block_m, cfg1, cfg2, fused) pins all choices
 # and ~1.2x faster uncached on RTX PRO 6000, so it is the default; set
 # SGLANG_SM12X_W4A8_H2DECODE=0 to fall back to the f32 decode chain.
 _H2_FALSY = ("0", "false", "no", "n", "off")
+_H2_TRUTHY = ("1", "true", "yes", "y", "on")
 _h2v = os.environ.get("SGLANG_SM12X_W4A8_H2DECODE", "").strip().lower()
 if _h2v == "":
     _USE_DECODE_H2 = True
-elif _h2v in _H2_FALSY or _h2v in ("1", "true", "yes", "y", "on"):
+elif _h2v in _H2_FALSY or _h2v in _H2_TRUTHY:
     _USE_DECODE_H2 = _h2v not in _H2_FALSY
 else:
     raise ValueError(f"SGLANG_SM12X_W4A8_H2DECODE: unrecognized value {_h2v!r}")
@@ -879,20 +880,27 @@ def run_moe_w4a8(
     # _FPCACHE_MIN_TPE=64. Hoisted above the legality asserts: the fused BN
     # check must key on the SAME condition the launch uses (stacks= can drop
     # one cache, making a gate-only BN=256 requirement spuriously reject
-    # h %% 256 != 0 shapes that actually launch with BN=128).
+    # h % 256 != 0 shapes that actually launch with BN=128).
     w13_8, w2_8 = fp8_cache if fp8_cache is not None else (None, None)
-    _gate = t * topk >= _FPCACHE_MIN_TPE * e
+    _gate = npair >= _FPCACHE_MIN_TPE * e
     fp8w1 = w13_8 is not None and _gate
     fp8w2 = w2_8 is not None and _gate
     # Tile legality: the K loop and the N grid drop a silent remainder.
     if fused:
-        bn2f, bk2f, _, _ = _FUSED2_ENV or (
-            (256, 128, 8, 2) if fp8w2 else (128, 128, 4, 2)
-        )
         assert i % 128 == 0, f"inter {i} not a multiple of fused gemm1 BN 128"
         assert h % _FUSED1_ENV[0] == 0, (
             f"hidden {h} not a multiple of BK {_FUSED1_ENV[0]}"
         )
+        # Resolve the fused gemm2 cfg ONCE (separate assert-side and
+        # launch-side copies can drift -- that drift caused the round-3
+        # gate/launch mismatch). BN=256 needs H % 256 == 0 for the column
+        # tiles; such H falls back to BN=128 instead of rejecting a perfectly
+        # launchable call (default cache build + H=640 used to assert
+        # mid-forward). An explicit SGLANG_SM12X_W4A8_FUSED2 stays strict.
+        cfg2f = _FUSED2_ENV or (
+            (256, 128, 8, 2) if (fp8w2 and h % 256 == 0) else (128, 128, 4, 2)
+        )
+        bn2f, bk2f, _, _ = cfg2f
         assert bk2f == 128, "fused gemm2 a2_s2 addressing requires BK == 128"
         assert h % bn2f == 0, f"hidden {h} not a multiple of gemm2 BN {bn2f}"
     else:
@@ -949,9 +957,7 @@ def run_moe_w4a8(
         nbf = i // 128
         a2s2 = ws["a2_s2"][:rp]
         bkf1, nwf1, nsf1 = _FUSED1_ENV
-        bn2f, bk2f, nw2f, ns2f = _FUSED2_ENV or (
-            (256, 128, 8, 2) if fp8w2 else (128, 128, 4, 2)
-        )
+        bn2f, bk2f, nw2f, ns2f = cfg2f
         _gemm1_fused[(tiles * nbf,)](
             x8,
             x_s,
