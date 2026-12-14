@@ -200,12 +200,27 @@ def _row_quant(x_ptr, q_ptr, s_ptr, n_cols: tl.constexpr, BK: tl.constexpr):
 
 
 @triton.jit
+def _sf_sw(row, col, SFK: tl.constexpr):
+    """Canonical 128x4 swizzled scale offset for linear scale coord (row, col).
+
+    Matches ``swizzle_blockscale``: [Mp, Kp] -> (Mp/128, Kp/4) tiles of
+    (32 rows x 4 row-groups x 4 subcols); requires Kp == K // 16 a multiple of
+    4 and Mp == NPB (rows padded to 128), so the per-expert base row e*NPB
+    folds into the tile-row term exactly.
+    """
+    return ((row >> 7) * (SFK >> 2) + (col >> 2)) * 512 \
+        + (row & 31) * 16 + ((row >> 5) & 3) * 4 + (col & 3)
+
+
+@triton.jit
 def _w4a8_gemm(
     a_ptr, a_s_ptr, w_ptr, sf_ptr, gs_ptr, sid_ptr, ntp_ptr, eid_ptr, rw_ptr, out_ptr,
     npair,
     N: tl.constexpr, K: tl.constexpr, TOPK: tl.constexpr, GATED: tl.constexpr,
     OUT_MODE: tl.constexpr,  # 0: inter rows by sorted slot (GEMM1); 1: pair partials by sid
     FP8W: tl.constexpr,      # weights pre-decoded to fp8 (build_fp8_cache)
+    SFSW: tl.constexpr,      # scale factors in canonical 128x4 swizzle (pad128 rows)
+    NPB: tl.constexpr,       # swizzled scale rows per expert (pad128(N)); unused if not SFSW
     BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -234,8 +249,13 @@ def _w4a8_gemm(
         else:
             j = kb * (BK // 2) + tl.arange(0, BK // 2)
             packed = tl.load(w_ptr + (e * N + ns[:, None]) * (K // 2) + j[None, :])
-            sfb = tl.load(sf_ptr + (e * N + ns[:, None]) * (K // 16)
-                          + (kb * (BK // 16) + tl.arange(0, BK // 16))[None, :]).to(tl.int32)
+            sfo = kb * (BK // 16) + tl.arange(0, BK // 16)
+            if SFSW:
+                sfb = tl.load(sf_ptr + _sf_sw(e * NPB + ns[:, None], sfo[None, :],
+                                              K // 16)).to(tl.int32)
+            else:
+                sfb = tl.load(sf_ptr + (e * N + ns[:, None]) * (K // 16)
+                              + sfo[None, :]).to(tl.int32)
             flag = ((sfb >> 7) & 1).to(tl.uint8)  # MixFP4: per-16 e2m1 vs e0m3
             sf = (sfb & 0x7F).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
             sf8 = tl.reshape(tl.broadcast_to(sf[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
@@ -301,7 +321,8 @@ def _gemm1_fused(
     a_ptr, a_s_ptr, w_ptr, sf_ptr, gs_ptr, sid_ptr, ntp_ptr, eid_ptr,
     a2_ptr, a2s_ptr, npair,
     I_: tl.constexpr, K: tl.constexpr, TOPK: tl.constexpr, NBK: tl.constexpr,
-    FP8W: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    FP8W: tl.constexpr, SFSW: tl.constexpr, NPB: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
     """Gate+up in one tile (cols n and I+n), silu*up epilogue, per-128-col fp8 quant."""
     pid = tl.program_id(0)
@@ -332,8 +353,12 @@ def _gemm1_fused(
             sfo = kb * (BK // 16) + tl.arange(0, BK // 16)
             pg = tl.load(w_ptr + (e * NI + ns[:, None]) * (K // 2) + j[None, :])
             pu = tl.load(w_ptr + (e * NI + I_ + ns[:, None]) * (K // 2) + j[None, :])
-            sg = tl.load(sf_ptr + (e * NI + ns[:, None]) * (K // 16) + sfo[None, :])
-            su = tl.load(sf_ptr + (e * NI + I_ + ns[:, None]) * (K // 16) + sfo[None, :])
+            if SFSW:
+                sg = tl.load(sf_ptr + _sf_sw(e * NPB + ns[:, None], sfo[None, :], K // 16))
+                su = tl.load(sf_ptr + _sf_sw(e * NPB + I_ + ns[:, None], sfo[None, :], K // 16))
+            else:
+                sg = tl.load(sf_ptr + (e * NI + ns[:, None]) * (K // 16) + sfo[None, :])
+                su = tl.load(sf_ptr + (e * NI + I_ + ns[:, None]) * (K // 16) + sfo[None, :])
             fg = ((sg.to(tl.int32) >> 7) & 1).to(tl.uint8)
             fu = ((su.to(tl.int32) >> 7) & 1).to(tl.uint8)
             vg = (sg & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
@@ -369,7 +394,8 @@ def _gemm2_fused(
     a_ptr, a2s_ptr, w_ptr, sf_ptr, gs_ptr, sid_ptr, ntp_ptr, eid_ptr, rw_ptr, out_ptr,
     npair,
     N: tl.constexpr, K: tl.constexpr, TOPK: tl.constexpr, NBK: tl.constexpr,
-    FP8W: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+    FP8W: tl.constexpr, SFSW: tl.constexpr, NPB: tl.constexpr,
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
 ):
     """Down GEMM, per-K-block row scale inside the k-loop, sid-keyed partials
     consumed by _combine (deterministic; see finalize note at top of file)."""
@@ -396,8 +422,11 @@ def _gemm2_fused(
         else:
             j = kb * (BK // 2) + tl.arange(0, BK // 2)
             packed = tl.load(w_ptr + (e * N + ns[:, None]) * (K // 2) + j[None, :])
-            sfb = tl.load(sf_ptr + (e * N + ns[:, None]) * (K // 16)
-                          + (kb * (BK // 16) + tl.arange(0, BK // 16))[None, :])
+            sfo = kb * (BK // 16) + tl.arange(0, BK // 16)
+            if SFSW:
+                sfb = tl.load(sf_ptr + _sf_sw(e * NPB + ns[:, None], sfo[None, :], K // 16))
+            else:
+                sfb = tl.load(sf_ptr + (e * N + ns[:, None]) * (K // 16) + sfo[None, :])
             flag = ((sfb.to(tl.int32) >> 7) & 1).to(tl.uint8)
             sfv = (sfb & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
             sf8 = tl.reshape(tl.broadcast_to(sfv[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
@@ -418,6 +447,7 @@ def _gemm2_fused(
 
 @triton.jit
 def _decode_w8(w_ptr, sf_ptr, out_ptr, n_rows, K: tl.constexpr,
+               N: tl.constexpr, SFSW: tl.constexpr, NPB: tl.constexpr,
                BR: tl.constexpr, BLK: tl.constexpr):
     """One-shot NVFP4->FP8 decode of a whole [rows, K/2] x [rows, K/16] weight
     stack (rows = E*R flattened); identical elementwise math to the in-GEMM
@@ -430,9 +460,14 @@ def _decode_w8(w_ptr, sf_ptr, out_ptr, n_rows, K: tl.constexpr,
     j = pk * (BLK // 2) + tl.arange(0, BLK // 2)
     packed = tl.load(w_ptr + rows[:, None] * (K // 2) + j[None, :],
                      mask=rmask[:, None], other=0)
-    sfb = tl.load(sf_ptr + rows[:, None] * (K // 16)
-                  + (pk * (BLK // 16) + tl.arange(0, BLK // 16))[None, :],
-                  mask=rmask[:, None], other=0).to(tl.int32)
+    sfo = pk * (BLK // 16) + tl.arange(0, BLK // 16)
+    if SFSW:
+        sfrow = (rows // N) * NPB + (rows % N)
+        sfb = tl.load(sf_ptr + _sf_sw(sfrow[:, None], sfo[None, :], K // 16),
+                      mask=rmask[:, None], other=0).to(tl.int32)
+    else:
+        sfb = tl.load(sf_ptr + rows[:, None] * (K // 16) + sfo[None, :],
+                      mask=rmask[:, None], other=0).to(tl.int32)
     flag = ((sfb >> 7) & 1).to(tl.uint8)
     sf = (sfb & 0x7F).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
     sf8 = tl.reshape(tl.broadcast_to(sf[:, :, None], (BR, BLK // 16, 8)), (BR, BLK // 2))
@@ -444,21 +479,27 @@ def _decode_w8(w_ptr, sf_ptr, out_ptr, n_rows, K: tl.constexpr,
              tl.interleave(lo, hi), mask=rmask[:, None])
 
 
-def build_fp8_cache(w13, w13_sf, w2, w2_sf):
+def build_fp8_cache(w13, w13_sf, w2, w2_sf, sf_swizzled=False):
     """Decode packed-NVFP4 weights to plain FP8 once (2x the bytes, no scales).
 
     GEMMs run bit-identical FP8 dots on cached weights, removing the per-tile
     PRMT/cvt decode and its register->smem layout conversion. Caller keeps the
-    cache alive with the weights (it is keyed on their storage)."""
+    cache alive with the weights (it is keyed on their storage).
+    ``sf_swizzled=True`` reads the canonical 128x4-swizzled, pad128 scale
+    payload (see ``swizzle_blockscale``) instead of the raw linear layout."""
     e, two_i, kh = w13.shape
     h, ih = w2.shape[1], w2.shape[2] * 2
     out13 = torch.empty(e, two_i, kh * 2, dtype=_FP8, device=w13.device)
     out2 = torch.empty(e, h, ih, dtype=_FP8, device=w2.device)
-    for w, sf, o, K in ((w13, w13_sf, out13, kh * 2), (w2, w2_sf, out2, ih)):
+    for w, sf, o, K, n in ((w13, w13_sf, out13, kh * 2, two_i),
+                           (w2, w2_sf, out2, ih, h)):
+        assert not sf_swizzled or (K // 16) % 4 == 0, \
+            f"swizzled SF needs pad4 SF cols (K/16={K // 16})"
         rows = w.shape[0] * w.shape[1]
         blk = min(128, K)
         _decode_w8[(triton.cdiv(rows, 32), K // blk)](
             w.view(torch.uint8), sf.view(torch.int8), o, rows, K=K,
+            N=n, SFSW=sf_swizzled, NPB=(n + 127) // 128 * 128,
             BR=32, BLK=blk, num_warps=4)
     return out13, out2
 
@@ -498,7 +539,8 @@ def _align(topk_ids, num_experts, block, ws):
 
 
 def run_moe_w4a8(hidden_states, topk_ids, topk_weights, w13, w13_sf, w13_gs,
-                 w2, w2_sf, w2_gs, workspace=None, fp8_cache=None):
+                 w2, w2_sf, w2_gs, workspace=None, fp8_cache=None,
+                 sf_swizzled=False):
     t, h = hidden_states.shape
     e, two_i, _ = w13.shape
     i = w2.shape[2] * 2
@@ -506,6 +548,16 @@ def run_moe_w4a8(hidden_states, topk_ids, topk_weights, w13, w13_sf, w13_gs,
     dev = hidden_states.device
     npair = t * topk
     bm, cfg1, cfg2, fused = _select(t, topk, e)
+    # Canonical (CUTLASS) scale payload: 128x4-swizzled with rows padded to
+    # 128 (swizzle_blockscale); weights stay unpadded. Raw-linear callers
+    # (tests, builder fixtures) keep sf_swizzled=False.
+    pb13 = (two_i + 127) // 128 * 128
+    pb2 = (h + 127) // 128 * 128
+    if sf_swizzled:
+        assert w13_sf.shape[1] == pb13 and w13_sf.shape[2] == (h + 63) // 64 * 4, \
+            f"w13_sf {tuple(w13_sf.shape)} not canonical ({pb13}, pad4(H/16))"
+        assert w2_sf.shape[1] == pb2 and w2_sf.shape[2] == (i + 63) // 64 * 4, \
+            f"w2_sf {tuple(w2_sf.shape)} not canonical ({pb2}, pad4(I/16))"
     if w13_gs.ndim == 1:
         w13_gs = torch.stack([w13_gs, w13_gs], 1)
     ws = workspace if workspace is not None else allocate_workspace(
@@ -552,14 +604,16 @@ def run_moe_w4a8(hidden_states, topk_ids, topk_weights, w13, w13_sf, w13_gs,
             x8, x_s, (w13_8 if fp8w1 else w13).view(torch.uint8 if not fp8w1 else torch.float8_e4m3fn),
             w13_sf.view(torch.int8), w13_gs,
             sids, ntp, eids, a2, a2s2, npair,
-            I_=i, K=h, TOPK=topk, NBK=nbf, FP8W=fp8w1, BM=bm, BN=128, BK=bkf1,
+            I_=i, K=h, TOPK=topk, NBK=nbf, FP8W=fp8w1, SFSW=sf_swizzled,
+            NPB=pb13, BM=bm, BN=128, BK=bkf1,
             num_warps=nwf1, num_stages=nsf1)
         _gemm2_fused[(tiles * (h // bn2f),)](
             a2, a2s2, (w2_8 if fp8w2 else w2).view(torch.uint8 if not fp8w2 else torch.float8_e4m3fn),
             w2_sf.view(torch.int8),
             w2_gs if w2_gs.ndim == 0 else w2_gs.view(-1),
             sids, ntp, eids, topk_weights, part, npair,
-            N=h, K=i, TOPK=topk, NBK=nbf, FP8W=fp8w2, BM=bm, BN=bn2f, BK=bk2f,
+            N=h, K=i, TOPK=topk, NBK=nbf, FP8W=fp8w2, SFSW=sf_swizzled,
+            NPB=pb2, BM=bm, BN=bn2f, BK=bk2f,
             num_warps=nw2f, num_stages=ns2f)
         return _finalize()
 
@@ -571,6 +625,7 @@ def run_moe_w4a8(hidden_states, topk_ids, topk_weights, w13, w13_sf, w13_gs,
         w13_sf.view(torch.int8), _ONE,
         sids, ntp, eids, topk_weights, inter, npair,
         N=2 * i, K=h, TOPK=topk, GATED=False, OUT_MODE=0, FP8W=fp8w1,
+        SFSW=sf_swizzled, NPB=pb13,
         BM=bm, BN=bn1, BK=bk1, num_warps=nw1, num_stages=ns1)
 
     _act_quant[(triton.cdiv(rp, 8),)](
@@ -584,5 +639,6 @@ def run_moe_w4a8(hidden_states, topk_ids, topk_weights, w13, w13_sf, w13_gs,
         w2_gs if w2_gs.ndim == 0 else w2_gs.view(-1),
         sids, ntp, eids, topk_weights, part, npair,
         N=h, K=i, TOPK=topk, GATED=False, OUT_MODE=1, FP8W=fp8w2,
+        SFSW=sf_swizzled, NPB=pb2,
         BM=bm, BN=bn2, BK=bk2, num_warps=nw2, num_stages=ns2)
     return _finalize()
