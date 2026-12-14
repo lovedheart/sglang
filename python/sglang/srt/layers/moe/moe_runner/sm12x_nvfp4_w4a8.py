@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 
@@ -28,7 +29,7 @@ from sglang.srt.layers.moe.moe_runner.sm12x_nvfp4_bf16 import (
     _pad_rows,
 )
 
-if False:  # TYPE_CHECKING
+if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
 logger = logging.getLogger(__name__)
@@ -55,12 +56,22 @@ def _fp8_cache(quant_info):
     if hit is None:
         from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import build_fp8_cache
 
-        hit = build_fp8_cache(quant_info.w13, quant_info.w13_sf,
-                              quant_info.w2, quant_info.w2_sf)
+        cache = build_fp8_cache(
+            quant_info.w13,
+            quant_info.w13_sf,
+            quant_info.w2,
+            quant_info.w2_sf,
+            sf_swizzled=True,
+        )
+        # Source refs pin the storage the data_ptr key names, so a key hit
+        # always refers to the same live weight tensors.
+        hit = (quant_info.w13, quant_info.w2, cache)
         _FPCACHE_BY_WEIGHT[key] = hit
-        logger.info("sm12x_nvfp4_w4a8: built FP8 weight cache (%.2f GB)",
-                    sum(t.numel() for t in hit) / 1e9)
-    return hit
+        logger.info(
+            "sm12x_nvfp4_w4a8: built FP8 weight cache (%.2f GB)",
+            sum(t.numel() for t in cache) / 1e9,
+        )
+    return hit[2]
 
 
 @dataclass
@@ -72,10 +83,11 @@ class Sm12xNvfp4W4A8MoeQuantInfo(MoeQuantInfo):
     """
 
     w13: torch.Tensor  # uint8 [E, 2I, H/2], [gate; up] rows
-    w13_sf: torch.Tensor  # fp8 [E, 2I, H/16], raw checkpoint (unswizzled) layout
+    w13_sf: torch.Tensor  # fp8 [E, pad128(2I), H/16], 128x4-swizzled
+    # (torchao swizzle_blockscale); run_moe_w4a8(sf_swizzled=True) addresses it
     w13_gs: torch.Tensor  # f32 [E] or [E, 2]
     w2: torch.Tensor  # uint8 [E, H, I/2]
-    w2_sf: torch.Tensor  # fp8 [E, H, I/16]
+    w2_sf: torch.Tensor  # fp8 [E, pad128(H), I/16], swizzled
     w2_gs: torch.Tensor  # f32 [E]
 
 
@@ -102,7 +114,7 @@ def fused_experts_none_to_sm12x_nvfp4_w4a8(
     dispatch_output,
     quant_info: Sm12xNvfp4W4A8MoeQuantInfo,
     runner_config,
-) -> "StandardCombineInput":
+) -> StandardCombineInput:
     from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import run_moe_w4a8
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
@@ -120,7 +132,9 @@ def fused_experts_none_to_sm12x_nvfp4_w4a8(
         )
     hidden = dispatch_output.hidden_states
     if dispatch_output.hidden_states_scale is not None:
-        raise NotImplementedError("sm12x_nvfp4_w4a8 expects unquantized BF16 activations.")
+        raise NotImplementedError(
+            "sm12x_nvfp4_w4a8 expects unquantized BF16 activations."
+        )
 
     topk_output = dispatch_output.topk_output
     topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
@@ -145,7 +159,7 @@ def fused_experts_none_to_sm12x_nvfp4_w4a8(
 
     # Keep the align histogram in range: padded/expert-offload ids (>= E) get
     # zero router weight, so routing them to expert E-1 adds no output.
-    ids = torch.where(ids >= 0, ids.clamp(max=e - 1), ids)
+    ids = ids.clamp(min=-1, max=e - 1)
 
     out = run_moe_w4a8(
         x,
@@ -159,5 +173,6 @@ def fused_experts_none_to_sm12x_nvfp4_w4a8(
         quant_info.w2_gs,
         workspace=_workspace(bucket, h, i, e, topk, hidden.device),
         fp8_cache=_fp8_cache(quant_info) if _FPCACHE else None,
+        sf_swizzled=True,
     )
     return StandardCombineInput(hidden_states=out[:t])
