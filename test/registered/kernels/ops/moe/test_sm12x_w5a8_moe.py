@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import pytest
 import torch
+
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
@@ -24,6 +25,15 @@ from sglang.kernels.ops.moe.sm12x_w5a8_moe import (
 
 if not is_sm12x_w5a8_available():
     pytest.skip("sm12x_w5a8_moe cubin unavailable", allow_module_level=True)
+
+from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
+from sglang.srt.layers.moe.moe_runner.sm12x_mxfp5 import (
+    Sm12xW5A8MoeQuantInfo,
+    _quant_e4m3_rows,
+    fused_experts_none_to_sm12x_w5a8,
+)
+from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
+from sglang.srt.layers.moe.topk import StandardTopKOutput
 
 REL_L2_TOL = 2e-3
 
@@ -238,3 +248,127 @@ class TestGrouped:
         w5a8_moe_grouped(A_sorted, Bp, C, a_sorted, e8s, plan.map, n, k, KS=1)
         torch.cuda.synchronize()
         assert C[~vm].abs().sum().item() == 0.0
+
+
+class TestRunner:
+    """The sm12x_mxfp5 fused MoE runner (moe_runner/sm12x_mxfp5.py), which owns
+    its activation quantization, tile map consumption and top-k combine. The
+    tests above drive w5a8_group_prep directly, so none of them executes the
+    runner's own use of the plan."""
+
+    # N = 2I gate|up rows, K = hidden; 5K/8 and 5I/8 stay 16B-multiples.
+    T, E, TOPK, N, K = 64, 16, 8, 512, 256
+    # Each GEMM's floor is bf16 output rounding (~1.65e-3), but the SwiGLU
+    # intermediate is re-quantized to e4m3, so a near-boundary c1 value flips a
+    # code here and not in the reference: measured 7e-3..1.0e-2 end to end.
+    # Per-GEMM fidelity is TestGrouped's gate; this one rules out wrong operands.
+    REL_TOL = 3e-2
+    REPEATS = 10
+
+    def _case(self, seed=5):
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        T, E, topk, n, k = self.T, self.E, self.TOPK, self.N, self.K
+        W13 = torch.randn(E, n, k, generator=g, dtype=torch.float64)
+        W2 = torch.randn(E, k, n // 2, generator=g, dtype=torch.float64)
+        A = torch.randn(T, k, generator=g, dtype=torch.float64)
+        logits = torch.randn(T, E, generator=g)
+        topk_ids = logits.topk(topk, dim=1).indices.to("cuda").to(torch.int32)
+        topk_weights = (
+            torch.softmax(logits, 1).gather(1, topk_ids.cpu()).to("cuda").float()
+        )
+
+        b13, b13_e8, b2, b2_e8, w13q, w2q = [], [], [], [], [], []
+        for e in range(E):
+            codes, e8 = q_w5(W13[e])
+            b13.append(pack5(codes))
+            b13_e8.append(e8)
+            w13q.append(dequant_w(codes, e8))
+            codes, e8 = q_w5(W2[e])
+            b2.append(pack5(codes))
+            b2_e8.append(e8)
+            w2q.append(dequant_w(codes, e8))
+        quant_info = Sm12xW5A8MoeQuantInfo(
+            w13=torch.stack(b13).cuda(),
+            w13_e8=torch.stack(b13_e8).cuda(),
+            w2=torch.stack(b2).cuda(),
+            w2_e8=torch.stack(b2_e8).cuda(),
+        )
+        w13q, w2q = torch.stack(w13q).cuda(), torch.stack(w2q).cuda()
+
+        hidden = A.to(torch.bfloat16).cuda()
+        q, s = _quant_e4m3_rows(hidden.double())
+        adq = (
+            q.view(torch.float8_e4m3fn)
+            .double()
+            .view(T, k // 128, 128)
+            .mul(s.double()[:, :, None])
+            .view(T, k)
+        )
+
+        ref = torch.zeros(T, k, dtype=torch.float64, device="cuda")
+        for tok in range(T):
+            for j in range(topk):
+                e = int(topk_ids[tok, j])
+                y13 = (adq[tok] @ w13q[e].T).to(torch.bfloat16)
+                inter = (
+                    torch.nn.functional.silu(y13[: n // 2].float())
+                    * y13[n // 2 :].float()
+                )
+                q2, s2 = _quant_e4m3_rows(inter.double()[None, :])
+                inter_dq = (
+                    q2.view(torch.float8_e4m3fn)
+                    .double()
+                    .view(1, -1, 128)
+                    .mul(s2.double()[:, :, None])
+                    .view(-1)
+                )
+                ref[tok] += inter_dq @ w2q[e].T * float(topk_weights[tok, j])
+
+        cfg = MoeRunnerConfig(
+            num_experts=E,
+            hidden_size=k,
+            intermediate_size_per_partition=n // 2,
+            top_k=topk,
+            num_fused_shared_experts=0,
+            activation="silu",
+            is_gated=True,
+        )
+        dispatch = StandardDispatchOutput(
+            hidden_states=hidden,
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(
+                topk_weights=topk_weights, topk_ids=topk_ids, router_logits=logits
+            ),
+        )
+        return dispatch, quant_info, cfg, ref
+
+    def test_runner_matches_dequantized_reference(self):
+        """The runner must feed the cubin the row ranges the plan describes. A
+        runner-built map that shifted each tile by the expert's tile index
+        instead of its intra-expert tile made most CTAs read and write rows
+        outside the sorted stream: the output stopped tracking the dequantized
+        weights at all (rel-L2 ~1.0 instead of ~1e-2)."""
+        dispatch, quant_info, cfg, ref = self._case()
+        out = fused_experts_none_to_sm12x_w5a8(dispatch, quant_info, cfg).hidden_states
+        rel = _rel_l2(out.double(), ref)
+        assert rel <= self.REL_TOL, rel
+
+    def test_runner_output_is_bitwise_repeatable(self):
+        """Greedy serving needs the same logits for the same batch. Combining by
+        accumulating each slot into its token row (index_add_) leaves the fp32
+        summation order to atomic arrival, which repeated inputs answered
+        differently (12/30 repeats at T=64 x top-8)."""
+        from sglang.kernels.ops.moe.sm12x_w5a8_moe import is_sm12x_w5a8_available
+
+        assert is_sm12x_w5a8_available()
+        dispatch, quant_info, cfg, _ = self._case(seed=9)
+        base = (
+            fused_experts_none_to_sm12x_w5a8(dispatch, quant_info, cfg)
+            .hidden_states.view(torch.uint8)
+            .clone()
+        )
+        for i in range(self.REPEATS):
+            out = fused_experts_none_to_sm12x_w5a8(
+                dispatch, quant_info, cfg
+            ).hidden_states.view(torch.uint8)
+            assert torch.equal(out, base), f"repeat {i} diverged"

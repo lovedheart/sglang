@@ -4,8 +4,9 @@ Drives the QMMA cubin pair built offline from ``~/gemm_dev/w5/w5a8.cu`` (entries
 ``w5a8_gemm`` dense / ``w5a8_gemm_grouped`` grouped; loaded by
 ``sglang.kernels.ops.moe.sm12x_w5a8_moe``). Contract: the router output is
 sorted expert-major into a padded row stream (16 rows per tile), both GEMMs
-consume the same sorted stream and tile map, and combine scatters the
-per-slot results back to tokens with the top-k weights.
+consume the same sorted stream and tile map, and combine gathers the per-slot
+results back and sums the top-k in slot order (no atomics, so repeats of one
+batch are bit-identical).
 
 Measured on RTX PRO 6000 (w5/RESULTS.md P2a/P2d, CUDA-graph timing): decode
 gemm1 M1 N1280 K2560 4.26 us, gemm2 M1 N2560 K640 3.51 us; grouped T60
@@ -37,9 +38,7 @@ if TYPE_CHECKING:
         StandardDispatchOutput,
     )
 
-_BM = 16
 _E4M3_MAX = 448.0
-_SENTINEL = 0xFFFFFFFF
 
 
 @dataclass
@@ -68,45 +67,13 @@ def _quant_e4m3_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q.view(m, k).view(torch.uint8), s.squeeze(-1).float()
 
 
-def _sorted_routing(topk_ids: torch.Tensor, num_experts: int):
-    """Expert-major sort of the flat (token,k) slots, CUDA-graph-safe: every
-    quantity stays on device with data-independent shapes (bounds from slot
-    and expert counts only, no host reads)."""
-    slots = topk_ids.numel()
-    flat = topk_ids.reshape(-1).to(torch.int32)
-    order = torch.argsort(flat, stable=True)
-    es = flat[order]
-    counts = torch.bincount(es, minlength=num_experts)
-    tiles = (counts + _BM - 1) // _BM
-    cum_tiles = torch.cumsum(tiles, 0)
-    moff = cum_tiles * _BM - tiles * _BM  # sorted-row base per expert
-    runpos = torch.arange(slots, device=flat.device, dtype=torch.int32) - (
-        torch.cumsum(counts, 0) - counts
-    )[es]
-    row_sorted = moff[es] + runpos
-    # Worst-case tile budget: every active expert wastes < 1 tile of padding.
-    tiles_cap = min(num_experts, slots) + (slots + _BM - 1) // _BM
-    t_idx = torch.arange(tiles_cap, device=flat.device, dtype=torch.int32)
-    live = t_idx < cum_tiles[-1]
-    e_tile = torch.searchsorted(cum_tiles, t_idx.to(torch.int32), right=True).clamp(
-        max=num_experts - 1
-    )
-    t_start = t_idx - (cum_tiles - tiles)[e_tile]
-    map_u32 = torch.where(
-        live,
-        ((e_tile.to(torch.int64) << 16) | (moff[e_tile] + t_idx * _BM - t_start * _BM).to(torch.int64)).to(torch.int32),
-        torch.tensor(-1, dtype=torch.int32, device=flat.device),
-    ).view(torch.uint32)
-    return order, row_sorted, map_u32, tiles_cap, tiles_cap * _BM
-
-
 @register_fused_func("none", "sm12x_mxfp5")
 def fused_experts_none_to_sm12x_w5a8(
-    dispatch_output: "StandardDispatchOutput",
+    dispatch_output: StandardDispatchOutput,
     quant_info: Sm12xW5A8MoeQuantInfo,
     runner_config: MoeRunnerConfig,
-) -> "StandardCombineInput":
-    from sglang.kernels.ops.moe.sm12x_w5a8_moe import w5a8_moe_grouped
+) -> StandardCombineInput:
+    from sglang.kernels.ops.moe.sm12x_w5a8_moe import w5a8_group_prep, w5a8_moe_grouped
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
     cfg = runner_config
@@ -129,7 +96,9 @@ def fused_experts_none_to_sm12x_w5a8(
 
     hidden = dispatch_output.hidden_states
     if hidden.dtype != torch.bfloat16:
-        raise NotImplementedError(f"sm12x_mxfp5 requires BF16 activations, got {hidden.dtype}.")
+        raise NotImplementedError(
+            f"sm12x_mxfp5 requires BF16 activations, got {hidden.dtype}."
+        )
     topk_output = dispatch_output.topk_output
     topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
     if cfg.routed_scaling_factor is not None:
@@ -141,36 +110,53 @@ def fused_experts_none_to_sm12x_w5a8(
     topk = topk_ids.shape[1]
     dev = hidden.device
 
-    order, row_sorted, map_u32, tiles_cap, tpad = _sorted_routing(topk_ids, e)
+    plan = w5a8_group_prep(topk_ids, topk_weights, e)
+    tpad = plan.row_count
     if tpad >= 1 << 16:
         raise NotImplementedError(
             f"padded row count {tpad} exceeds the 16-bit row0 field of the "
             f"tile map; chunk the batch (topk {topk} x {t} tokens)."
         )
-    tok_sorted = (order // topk).to(torch.int64)
-    row_sorted = row_sorted.to(torch.int64)
+    # slot -> sorted row, in flat (token, k) order; slot // topk is its token row.
+    slot_row = plan.slot_row.to(torch.int64)
+    tok_rows = torch.arange(topk_ids.numel(), device=dev, dtype=torch.int64) // topk
 
     # GEMM1 on the expert-sorted stream: gather rows first so the kernel reads
-    # contiguous bucket-padded A (one physical row per (token,k) slot).
+    # contiguous bucket-padded A (one physical row per (token,k) slot). Rows no
+    # slot claims stay zero, which the kernel turns into zero outputs.
     a_u8, a_s = _quant_e4m3_rows(hidden.float())
     a_buf = torch.zeros(tpad, h, dtype=torch.uint8, device=dev)
     as_buf = torch.zeros(tpad, h // 128, dtype=torch.float32, device=dev)
-    a_buf[row_sorted] = a_u8[tok_sorted]
-    as_buf[row_sorted] = a_s[tok_sorted]
+    a_buf[slot_row] = a_u8[tok_rows]
+    as_buf[slot_row] = a_s[tok_rows]
 
     c1 = torch.zeros(tpad, n13, dtype=torch.bfloat16, device=dev)
     # KS=1: the kernel never touches WSP/CNT then (ops contract).
-    w5a8_moe_grouped(a_buf, quant_info.w13, c1, as_buf, quant_info.w13_e8,
-                     map_u32, n13, h, None, None, 1)
+    w5a8_moe_grouped(
+        a_buf,
+        quant_info.w13,
+        c1,
+        as_buf,
+        quant_info.w13_e8,
+        plan.map,
+        n13,
+        h,
+        None,
+        None,
+        1,
+    )
 
     inter = torch.nn.functional.silu(c1[:, :i].float()) * c1[:, i:].float()
     a2_u8, a2_s = _quant_e4m3_rows(inter)
 
     c2 = torch.zeros(tpad, h, dtype=torch.bfloat16, device=dev)
-    w5a8_moe_grouped(a2_u8, quant_info.w2, c2, a2_s, quant_info.w2_e8,
-                     map_u32, h, i, None, None, 1)
+    w5a8_moe_grouped(
+        a2_u8, quant_info.w2, c2, a2_s, quant_info.w2_e8, plan.map, h, i, None, None, 1
+    )
 
-    out = torch.zeros(t, h, dtype=torch.float32, device=dev)
-    contrib = c2[row_sorted].float() * topk_weights.reshape(-1, 1)[order]
-    out.index_add_(0, tok_sorted, contrib)
+    # Gather each slot's row and sum the top-k in fixed slot order: accumulating
+    # into the token rows with index_add_ instead would make the result depend on
+    # atomic arrival order, so identical inputs would not repeat bit-for-bit.
+    weights = topk_weights.reshape(-1, 1).float()
+    out = (c2[slot_row].float() * weights).view(t, topk, h).sum(1)
     return StandardCombineInput(hidden_states=out.to(torch.bfloat16))

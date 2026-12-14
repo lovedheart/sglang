@@ -198,6 +198,7 @@ class W5A8GroupPlan(msgspec.Struct):
     """Routing -> expert-sorted launch plan (all buffers graph-capturable)."""
 
     sorted_rows_perm: torch.Tensor  # int32 [tiles_cap*BM]: sorted row -> token row
+    slot_row: torch.Tensor  # int32 [n]: slot -> its sorted row (perm inverse)
     valid_rows: torch.Tensor  # bool [tiles_cap*BM]: real vs bucket-padding row
     sorted_weights: torch.Tensor  # fp32 [tiles_cap*BM]: router weight, pad -> 0
     counts: torch.Tensor  # int64 [E]: assignments per expert
@@ -230,10 +231,17 @@ def w5a8_group_prep(
     topk = topk_ids.shape[-1]
     n = topk_ids.numel()
     if tiles_cap <= 0:
-        tiles_cap = (n + BM - 1) // BM + E  # worst case: every expert opens one tile
+        # sum_e ceil(c_e/BM) <= ceil(n/BM) + (experts the batch routes to), and
+        # that count is at most min(E, n): the bucket bounds every routed batch.
+        tiles_cap = (n + BM - 1) // BM + min(E, n)
     tpad = tiles_cap * BM
 
-    counts = torch.bincount(ids, minlength=E)
+    # bincount() round-trips through the host, which breaks graph capture;
+    # scatter_add of ones is device-only and integer sums are order-independent.
+    counts = torch.zeros(E, dtype=torch.int64, device=device)
+    counts.scatter_add_(
+        0, ids.to(torch.int64), torch.ones(n, dtype=torch.int64, device=device)
+    )
     tiles = (counts + BM - 1) // BM
     tiles_end = torch.cumsum(tiles, 0)
     tiles_base = tiles_end - tiles  # expert's first tile index
@@ -252,6 +260,10 @@ def w5a8_group_prep(
     valid[dest] = True
     weights = torch.zeros(tpad, dtype=torch.float32, device=device)
     weights[dest] = topk_weights.reshape(-1)[order]
+    # order[i] is the slot sitting at sorted row dest[i], so this scatter
+    # inverts the permutation; dest is unique, so no two writes collide.
+    slot_row = torch.zeros(n, dtype=torch.int32, device=device)
+    slot_row[order] = dest.to(torch.int32)
 
     # Per tile slot: expert via searchsorted on the cumsum, row0 = expert base
     # + intra-expert tile * BM; slots past the real tile count are sentinels.
@@ -266,6 +278,7 @@ def w5a8_group_prep(
 
     return W5A8GroupPlan(
         sorted_rows_perm=perm,
+        slot_row=slot_row,
         valid_rows=valid,
         sorted_weights=weights,
         counts=counts,
