@@ -41,7 +41,7 @@ _WORKSPACE_CACHE: dict[tuple, dict] = {}
 # math; ~1.2-1.4x faster GEMMs because the FP4 decode leaves the k-loop).
 # Read directly (not via envs) to keep this untracked WIP off tracked files.
 # Default ON: run_moe_w4a8 gates the cache by tokens-per-expert
-# (SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE, default 48), so small-batch calls stay
+# (SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE, default 64), so small-batch calls stay
 # on the fused decode path; large-batch calls (T>=4096 at E=512/topk=10)
 # measure ~1.3-1.7x faster GEMMs. Set SGLANG_SM12X_W4A8_FPCACHE=0 to opt out.
 _FPCACHE = __import__("os").environ.get("SGLANG_SM12X_W4A8_FPCACHE", "1").lower()

@@ -308,7 +308,7 @@ def _w4a8_fp8_cache(quant_info, npair: int, e: int):
     """FP8 weight cache for the W4A8 arm (sm12x_nvfp4_w4a8_moe.build_fp8_cache):
     bit-identical pre-decoded weights that remove the in-loop FP4 decode.
     Only pays off once tokens-per-expert clears the kernel-side gate
-    (SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE, default 48); below it the doubled
+    (SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE, default 64); below it the doubled
     streamed bytes cost more than the decode they remove, so don't build.
     Building allocates, so a miss during graph capture returns None."""
     from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import (
