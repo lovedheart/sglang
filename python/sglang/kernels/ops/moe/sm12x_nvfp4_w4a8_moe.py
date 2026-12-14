@@ -646,25 +646,36 @@ def _decode_w8(
     )
 
 
-def build_fp8_cache(w13, w13_sf, w2, w2_sf, sf_swizzled=False):
+def build_fp8_cache(w13, w13_sf, w2, w2_sf, sf_swizzled=False, stacks=("w13", "w2")):
     """Decode packed-NVFP4 weights to plain FP8 once (2x the bytes, no scales).
 
     GEMMs run bit-identical FP8 dots on cached weights, removing the per-tile
     PRMT/cvt decode and its register->smem layout conversion. Caller keeps the
     cache alive with the weights (it is keyed on their storage).
     ``sf_swizzled=True`` reads the canonical 128x4-swizzled, pad128 scale
-    payload (see ``swizzle_blockscale``) instead of the raw linear layout."""
+    payload (see ``swizzle_blockscale``) instead of the raw linear layout.
+    ``stacks`` selects which stacks to decode; skipped entries come back as
+    None and keep the in-loop FP4 decode. GEMM1 carries most of the win, so
+    stacks=("w13",) trades 1/3 of the cache bytes for a small latency loss."""
     e, two_i, kh = w13.shape
     h, ih = w2.shape[1], w2.shape[2] * 2
     assert kh * 2 % 128 == 0 and ih % 128 == 0, (
         "FP8 cache requires K % 128 == 0 for both weight stacks"
     )
-    out13 = torch.empty(e, two_i, kh * 2, dtype=_FP8, device=w13.device)
-    out2 = torch.empty(e, h, ih, dtype=_FP8, device=w2.device)
+    out13 = (
+        torch.empty(e, two_i, kh * 2, dtype=_FP8, device=w13.device)
+        if "w13" in stacks
+        else None
+    )
+    out2 = (
+        torch.empty(e, h, ih, dtype=_FP8, device=w2.device) if "w2" in stacks else None
+    )
     for w, sf, o, K, n in (
         (w13, w13_sf, out13, kh * 2, two_i),
         (w2, w2_sf, out2, ih, h),
     ):
+        if o is None:
+            continue
         assert not sf_swizzled or (K // 16) % 4 == 0, (
             f"swizzled SF needs pad4 SF cols (K/16={K // 16})"
         )
