@@ -187,6 +187,12 @@ class MoeRunner:
             from sglang.srt.layers.moe.moe_runner import (  # noqa: F401
                 sm12x_nvfp4_bf16,
             )
+        elif runner_backend.is_sm12x_nvfp4_w4a8():
+            self.runner_core = None  # SM12x NVFP4 W4A8 only supports fused path
+            # Import here (not at module top) to register the fused func.
+            from sglang.srt.layers.moe.moe_runner import (  # noqa: F401
+                sm12x_nvfp4_w4a8,
+            )
         elif runner_backend.is_sm12x_mxfp4():
             self.runner_core = None  # SM12x MXFP4 W4A16 only supports fused path
             # Import here (not at module top) to register the fused func.

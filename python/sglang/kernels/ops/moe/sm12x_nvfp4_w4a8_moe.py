@@ -1,0 +1,588 @@
+"""SM12x NVFP4 W4A8 grouped MoE: FP4 weights decoded to FP8 in-kernel.
+
+Five phases, mirroring the sm12x_nvfp4_bf16 runner structure:
+  0. per-token dynamic FP8 quantization of the BF16 activations
+  1. moe_align_block_size routing into BM-aligned expert tiles
+  2. grouped GEMM1 (gate|up): fp8 activations x in-kernel-decoded fp8 weights
+  3. silu*up activation + per-row dynamic FP8 requantization
+  4. grouped GEMM2 (down) -> per-pair BF16 partials (sid-indexed, one writer
+     per row) + a fixed-k-order FP32 combine into the token output
+
+Scale bytes are e4m3 magnitudes whose bit 7 is a MixFP4 selector: 0 = NVFP4
+e2m1 nibble, 1 = e0m3 integer nibble {0..7}. Decode runs through PRMT register
+tables at ~1 instruction per weight (bit-exact vs the previous where-chain for
+flag=0); e2m1 * e4m3_sf is computed in fp32 and rounded once to fp8 (~0.03 rel
+error floor) before the fp8 tensor-core dot.
+
+Finalize is deterministic and CUDA-graph safe: GEMM2 writes one BF16 partial
+per routed pair (sid-indexed, single writer per row) and a fixed-k-order FP32
+combine reduces each token's topk partials, so repeated calls (and graph
+replays) are bit-exact. Per-pair results are tile-config invariant (fixed
+ascending K order), so the adaptive tile choice below is numerics-neutral.
+
+Optional build_fp8_cache() pre-decodes FP4 weights to FP8 once; the GEMMs then
+skip the in-loop PRMT decode (bit-identical, ~1.2-1.4x at >=16 tokens/expert;
+skipped below that since the cache doubles streamed weight bytes).
+"""
+
+from types import SimpleNamespace
+
+import os
+
+import torch
+import triton
+import triton.language as tl
+
+# Fused path: GEMM1 epilogue runs silu*up + per-(row,128-col) fp8 quant,
+# deleting the inter buffer and _act_quant (one launch, ~166 MB less traffic at
+# T4096, per-block scales are more accurate than per-row); it wins at large
+# token counts, so it is picked by _select below. SGLANG_SM12X_W4A8_FUSED=0/1
+# pins it off/on.
+# GEMM1 intermediate dtype. bf16 default: fp8 saves ~36us but doubles the end-to-end
+# quant error (silu acts on rounded gate/up), so fp8 is opt-in for stats-only paths.
+_INTERDT = {"fp8": torch.float8_e4m3fn, "bf16": torch.bfloat16, "f32": torch.float32}
+
+# Tile knobs (env-tunable for offline sweeps; numerics-neutral since the K
+# reduction order is fixed). BM is shared by moe_align, both GEMMs and the act
+# requant, so it stays one knob. BN/BK/warps/stages are per-GEMM.
+def _cfg(name):
+    v = os.environ.get(name)
+    return tuple(int(x) for x in v.split(",")) if v else None
+
+
+_BM_ENV = int(os.environ.get("SGLANG_SM12X_W4A8_BM", "0"))  # 0 = auto
+_CFG1_ENV = _cfg("SGLANG_SM12X_W4A8_CFG1")  # GEMM1 BN,BK,warps,stages
+_CFG2_ENV = _cfg("SGLANG_SM12X_W4A8_CFG2")  # GEMM2 BN,BK,warps,stages
+_FUSED_ENV = os.environ.get("SGLANG_SM12X_W4A8_FUSED")
+# Fused-path launch configs. GEMM1 BN stays 128 (a2 scale granularity is one
+# scale per 128 out-cols); GEMM2 BN is free. Unset GEMM2 default auto-shapes
+# for the cached-fp8 path (see run_moe_w4a8).
+_FUSED1_ENV = _cfg("SGLANG_SM12X_W4A8_FUSED1") or (128, 8, 3)  # BK, warps, stages
+_FUSED2_ENV = _cfg("SGLANG_SM12X_W4A8_FUSED2")  # BN, BK, warps, stages
+
+# Regimes keyed by average routed tokens/expert = num_tokens*topk/E (tuned on
+# RTX PRO 5090, E=512 topk=10 H=2560 I=640): at low tpe the small tile cuts
+# padding waste and GEMM1 latency; at high tpe BM=64 fused wins (BM=128
+# collapses at T=4096, BN=128 tiles lose on the weight-heavy GEMM2).
+# Cache gate re-tuned on RTX PRO 6000 fused path (T=2048 tpe=40 neutral,
+# T=4096 tpe=80 -29%): below 48 the doubled streamed fp8 bytes still cost
+# more than the decode they remove.
+_FPCACHE_MIN_TPE = float(os.environ.get("SGLANG_SM12X_W4A8_FPCACHE_MIN_TPE", "48"))
+_SMALL = (32, (256, 128, 8, 3), (128, 128, 4, 3), False)
+_LARGE = (64, (256, 128, 8, 3), (128, 64, 4, 2), True)
+_TPE_SPLIT = 32.0
+
+
+_OVERRIDE = None  # bench hook: (block_m, cfg1, cfg2, fused) pins all choices
+
+
+def _select(num_tokens, top_k, num_experts):
+    """(block_m, gemm1 cfg, gemm2 cfg, fused); monotone in num_tokens so a
+    bucket-cached workspace sized at the bucket always covers a smaller call."""
+    if _OVERRIDE is not None:
+        return _OVERRIDE
+    reg = _SMALL if num_tokens * top_k <= _TPE_SPLIT * num_experts else _LARGE
+    bm, cfg1, cfg2, fused = reg
+    if _BM_ENV > 0:
+        bm = _BM_ENV
+    if _CFG1_ENV is not None:
+        cfg1 = _CFG1_ENV
+    if _CFG2_ENV is not None:
+        cfg2 = _CFG2_ENV
+    if _FUSED_ENV is not None:
+        fused = _FUSED_ENV == "1"
+    return bm, cfg1, cfg2, fused
+
+from sglang.srt.layers.moe.moe_runner.triton_utils.moe_align_block_size import (
+    moe_align_block_size,)
+
+_FP8 = torch.float8_e4m3fn
+_ONE = None  # placeholder; set per-call below (dummy gs for non-scaled gemms)
+
+
+# Deterministic finalize (replaces the old bf16 atomic-add finalize, whose
+# CTA-arrival-order rounding broke bit-exact replay): GEMM2 stores one BF16
+# partial per routed pair, indexed by sid, and _combine reduces each token's
+# TOPK partials in fixed k-order with an FP32 accumulator. Every pair is
+# written exactly once, so no atomics are needed anywhere in the kernel;
+# tile-config changes cannot alter per-pair results (row-major tl.dot with a
+# fixed ascending K order), so the tuning sweep below is numerics-neutral.
+_COMBINE_BN = 128
+
+
+@triton.jit
+def _combine(part_ptr, ids_ptr, out_ptr, E, TOPK: tl.constexpr, N: tl.constexpr,
+             BN: tl.constexpr):
+    """out[t] = FP32 sum of part[t*TOPK + k] over k in fixed ascending order,
+    skipping pairs whose expert id is out of [0, E) (padding / non-local), so
+    a reused workspace needs no memset: every in-range pair's partial row is
+    rewritten by GEMM2 each launch and out-of-range rows are never read."""
+    t = tl.program_id(0)
+    nb = tl.program_id(1)
+    cols = nb * BN + tl.arange(0, BN)
+    acc = tl.zeros((BN,), dtype=tl.float32)
+    for k in range(TOPK):
+        e = tl.load(ids_ptr + t * TOPK + k)
+        p = tl.load(part_ptr + (t * TOPK + k) * N + cols).to(tl.float32)
+        acc += tl.where((e >= 0) & (e < E), p, 0.0)
+    tl.store(out_ptr + t * N + cols, acc.to(out_ptr.dtype.element_ty))
+
+
+# MixFP4 decode: per-16-block e2m1<->e0m3 choice selected by scale-byte bit 7
+# (flag=0 => plain NVFP4 e2m1, bit-identical to _e2m1). Magnitudes are PRMT.b32
+# register tables of e4m3 bytes:
+#   e2m1 {0,.5,1,1.5,2,3,4,6} -> 00 30 38 3C 40 44 48 4C   (ta*)
+#   e0m3 {0..7}                -> 00 38 40 44 48 4A 4C 4E   (tb*)
+# One PRMT per 4 bytes; lop3 0xD8 picks the table per byte; sign via SHL/AND/OR.
+# PRMT nibble indices must stay <= 7 (mask 0x07070707): bit 3 triggers PRMT
+# sign-extension mode. Verified bit-exact vs the where-chain on sm_120.
+_PRMT_ASM = tl.constexpr("""
+{
+.reg .b32 ta1, ta2, tb1, tb2, x, t1, t2, t3, sel, fm, ma, mb, g;
+mov.b32 ta1, 0x3C383000;
+mov.b32 ta2, 0x4C484440;
+mov.b32 tb1, 0x44403800;
+mov.b32 tb2, 0x4E4C4A48;
+and.b32 fm, $3, 0x01010101;
+mul.lo.u32 fm, fm, 255;
+and.b32 x, $2, 0x07070707;
+shr.b32 t1, x, 4;
+shr.b32 t2, x, 8;
+shr.b32 t3, x, 12;
+or.b32 sel, x, t1;
+or.b32 t2, t2, t3;
+and.b32 sel, sel, 0x00FF;
+and.b32 t2, t2, 0xFF00;
+or.b32 sel, sel, t2;
+prmt.b32 ma, ta1, ta2, sel;
+prmt.b32 mb, tb1, tb2, sel;
+lop3.b32 g, ma, mb, fm, 0xD8;
+shl.b32 t1, $2, 4;
+and.b32 t1, t1, 0x80808080;
+or.b32 $0, g, t1;
+shr.b32 x, $2, 4;
+and.b32 x, x, 0x07070707;
+shr.b32 t1, x, 4;
+shr.b32 t2, x, 8;
+shr.b32 t3, x, 12;
+or.b32 sel, x, t1;
+or.b32 t2, t2, t3;
+and.b32 sel, sel, 0x00FF;
+and.b32 t2, t2, 0xFF00;
+or.b32 sel, sel, t2;
+prmt.b32 ma, ta1, ta2, sel;
+prmt.b32 mb, tb1, tb2, sel;
+lop3.b32 g, ma, mb, fm, 0xD8;
+and.b32 t1, $2, 0x80808080;
+or.b32 $1, g, t1;
+}""")
+
+
+@triton.jit
+def _decode_prmt(packed, flag):
+    """(lo, hi) fp8 signed magnitudes per nibble; flag picks e2m1 vs e0m3."""
+    return tl.inline_asm_elementwise(
+        asm=_PRMT_ASM, constraints="=r,=r,r,r", args=[packed, flag],
+        dtype=(tl.float8e4nv, tl.float8e4nv), is_pure=True, pack=4)
+
+
+@triton.jit
+def _row_quant(x_ptr, q_ptr, s_ptr, n_cols: tl.constexpr, BK: tl.constexpr):
+    r = tl.program_id(0)
+    offs = tl.arange(0, BK)
+    m = offs < n_cols
+    v = tl.load(x_ptr + r * n_cols + offs, mask=m, other=0.0).to(tl.float32)
+    amax = tl.maximum(tl.max(tl.abs(v), axis=0), 1e-12)
+    scale = amax / 448.0
+    tl.store(q_ptr + r * n_cols + offs,
+             tl.clamp(v / scale, -448.0, 448.0).to(q_ptr.dtype.element_ty), mask=m)
+    tl.store(s_ptr + r, scale)
+
+
+@triton.jit
+def _w4a8_gemm(
+    a_ptr, a_s_ptr, w_ptr, sf_ptr, gs_ptr, sid_ptr, ntp_ptr, eid_ptr, rw_ptr, out_ptr,
+    npair,
+    N: tl.constexpr, K: tl.constexpr, TOPK: tl.constexpr, GATED: tl.constexpr,
+    OUT_MODE: tl.constexpr,  # 0: inter rows by sorted slot (GEMM1); 1: pair partials by sid
+    FP8W: tl.constexpr,      # weights pre-decoded to fp8 (build_fp8_cache)
+    BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    tiles_n = N // BN
+    pid_m = pid // tiles_n
+    pid_n = pid % tiles_n
+    if pid_m * BM >= tl.load(ntp_ptr):
+        return
+    e = tl.load(eid_ptr + pid_m)
+    if e < 0:
+        return
+    r = pid_m * BM + tl.arange(0, BM)
+    sid = tl.load(sid_ptr + r)
+    valid = sid < npair
+    tok = tl.minimum(sid, npair - 1) // TOPK
+    ns = pid_n * BN + tl.arange(0, BN)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for kb in range(0, K // BK):
+        kc = kb * BK + tl.arange(0, BK)
+        if OUT_MODE == 0:
+            a = tl.load(a_ptr + tok[:, None] * K + kc[None, :])
+        else:
+            a = tl.load(a_ptr + r[:, None] * K + kc[None, :])
+        if FP8W:
+            w8 = tl.load(w_ptr + (e * N + ns[:, None]) * K + kc[None, :])
+        else:
+            j = kb * (BK // 2) + tl.arange(0, BK // 2)
+            packed = tl.load(w_ptr + (e * N + ns[:, None]) * (K // 2) + j[None, :])
+            sfb = tl.load(sf_ptr + (e * N + ns[:, None]) * (K // 16)
+                          + (kb * (BK // 16) + tl.arange(0, BK // 16))[None, :]).to(tl.int32)
+            flag = ((sfb >> 7) & 1).to(tl.uint8)  # MixFP4: per-16 e2m1 vs e0m3
+            sf = (sfb & 0x7F).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            sf8 = tl.reshape(tl.broadcast_to(sf[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
+            f8 = tl.reshape(tl.broadcast_to(flag.to(tl.uint8)[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
+            wlo, whi = _decode_prmt(packed, f8)
+            wlo = (wlo.to(tl.float32) * sf8).to(tl.float8e4nv)
+            whi = (whi.to(tl.float32) * sf8).to(tl.float8e4nv)
+            w8 = tl.interleave(wlo, whi)
+        acc = tl.dot(a, tl.trans(w8), acc)
+    if OUT_MODE == 0:
+        a_s = tl.load(a_s_ptr + tok, mask=valid, other=0.0)
+        if GATED:
+            acc = acc * tl.where(ns < N // 2, tl.load(gs_ptr + e * 2),
+                                 tl.load(gs_ptr + e * 2 + 1))[None, :]
+        acc = acc * a_s[:, None]
+        tl.store(out_ptr + r[:, None] * N + ns[None, :],
+                 acc.to(out_ptr.dtype.element_ty), mask=valid[:, None])
+    else:
+        acc = acc * tl.load(a_s_ptr + r)[:, None] * tl.load(gs_ptr + e)
+        rw = tl.load(rw_ptr + sid, mask=valid, other=0.0)
+        # Per-pair FP32->BF16 partial row keyed by sid: exactly one writer per
+        # row (each in-range pair occupies one sorted slot), so a plain store
+        # is race-free; _combine's id check covers pairs GEMM2 never touches.
+        tl.store(out_ptr + sid[:, None] * N + ns[None, :],
+                 (acc * rw[:, None]).to(out_ptr.dtype.element_ty),
+                 mask=valid[:, None])
+
+
+@triton.jit
+def _act_quant(g_ptr, u_ptr, gs_ptr, sid_ptr, eid_ptr, ntp_ptr, a2_ptr, a2s_ptr, npair,
+               K: tl.constexpr, TOPK: tl.constexpr, GSC: tl.constexpr,
+               BM: tl.constexpr, BK: tl.constexpr, GBM: tl.constexpr):
+    pid = tl.program_id(0)
+    if pid * BM >= tl.load(ntp_ptr):
+        return
+    r = pid * BM + tl.arange(0, BM)
+    valid = r < tl.load(ntp_ptr)
+    sid = tl.load(sid_ptr + r, mask=valid, other=0)
+    tok = tl.minimum(sid, npair - 1) // TOPK
+    c = tl.arange(0, BK)
+    cm = c < K
+    g = tl.load(g_ptr + r[:, None] * (2 * K) + c[None, :],
+                mask=valid[:, None] & cm[None, :], other=0.0)
+    u = tl.load(u_ptr + r[:, None] * (2 * K) + c[None, :],
+                mask=valid[:, None] & cm[None, :], other=0.0)
+    if GSC:
+        e = tl.load(eid_ptr + r // GBM)  # GBM: gemm align block (64)
+        gg = tl.load(gs_ptr + e * 2)
+        gu = tl.load(gs_ptr + e * 2 + 1)
+        g = g * gg[:, None]
+        u = u * gu[:, None]
+    act = (g * tl.sigmoid(g)) * u
+    amax = tl.maximum(tl.max(tl.abs(act), axis=1), 1e-12)
+    s = amax / 448.0
+    tl.store(a2_ptr + r[:, None] * K + c[None, :],
+             tl.clamp(act / s[:, None], -448.0, 448.0).to(a2_ptr.dtype.element_ty),
+             mask=valid[:, None] & cm[None, :])
+    tl.store(a2s_ptr + r, s, mask=valid)
+
+
+@triton.jit
+def _gemm1_fused(
+    a_ptr, a_s_ptr, w_ptr, sf_ptr, gs_ptr, sid_ptr, ntp_ptr, eid_ptr,
+    a2_ptr, a2s_ptr, npair,
+    I_: tl.constexpr, K: tl.constexpr, TOPK: tl.constexpr, NBK: tl.constexpr,
+    FP8W: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    """Gate+up in one tile (cols n and I+n), silu*up epilogue, per-128-col fp8 quant."""
+    pid = tl.program_id(0)
+    tiles_n = I_ // BN
+    pid_m = pid // tiles_n
+    pid_n = pid % tiles_n
+    if pid_m * BM >= tl.load(ntp_ptr):
+        return
+    e = tl.load(eid_ptr + pid_m)
+    if e < 0:
+        return
+    r = pid_m * BM + tl.arange(0, BM)
+    sid = tl.load(sid_ptr + r)
+    valid = sid < npair
+    tok = tl.minimum(sid, npair - 1) // TOPK
+    ns = pid_n * BN + tl.arange(0, BN)
+    NI = 2 * I_
+    accg = tl.zeros((BM, BN), dtype=tl.float32)
+    accu = tl.zeros((BM, BN), dtype=tl.float32)
+    for kb in range(0, K // BK):
+        kc = kb * BK + tl.arange(0, BK)
+        a = tl.load(a_ptr + tok[:, None] * K + kc[None, :])
+        if FP8W:
+            wg = tl.load(w_ptr + (e * NI + ns[:, None]) * K + kc[None, :])
+            wu = tl.load(w_ptr + (e * NI + I_ + ns[:, None]) * K + kc[None, :])
+        else:
+            j = kb * (BK // 2) + tl.arange(0, BK // 2)
+            sfo = kb * (BK // 16) + tl.arange(0, BK // 16)
+            pg = tl.load(w_ptr + (e * NI + ns[:, None]) * (K // 2) + j[None, :])
+            pu = tl.load(w_ptr + (e * NI + I_ + ns[:, None]) * (K // 2) + j[None, :])
+            sg = tl.load(sf_ptr + (e * NI + ns[:, None]) * (K // 16) + sfo[None, :])
+            su = tl.load(sf_ptr + (e * NI + I_ + ns[:, None]) * (K // 16) + sfo[None, :])
+            fg = ((sg.to(tl.int32) >> 7) & 1).to(tl.uint8)
+            fu = ((su.to(tl.int32) >> 7) & 1).to(tl.uint8)
+            vg = (sg & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            vu = (su & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            f8g = tl.reshape(tl.broadcast_to(fg[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
+            f8u = tl.reshape(tl.broadcast_to(fu[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
+            s8g = tl.reshape(tl.broadcast_to(vg[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
+            s8u = tl.reshape(tl.broadcast_to(vu[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
+            lg, hg = _decode_prmt(pg, f8g)
+            lu, hu = _decode_prmt(pu, f8u)
+            lg = (lg.to(tl.float32) * s8g).to(tl.float8e4nv)
+            hg = (hg.to(tl.float32) * s8g).to(tl.float8e4nv)
+            lu = (lu.to(tl.float32) * s8u).to(tl.float8e4nv)
+            hu = (hu.to(tl.float32) * s8u).to(tl.float8e4nv)
+            wg = tl.interleave(lg, hg)
+            wu = tl.interleave(lu, hu)
+        accg = tl.dot(a, tl.trans(wg), accg)
+        accu = tl.dot(a, tl.trans(wu), accu)
+    a_s = tl.load(a_s_ptr + tok, mask=valid, other=0.0)
+    g = accg * (a_s * tl.load(gs_ptr + e * 2))[:, None]
+    u = accu * (a_s * tl.load(gs_ptr + e * 2 + 1))[:, None]
+    act = (g * tl.sigmoid(g)) * u
+    amax = tl.maximum(tl.max(tl.abs(act), axis=1), 1e-12)
+    s = amax / 448.0
+    tl.store(a2_ptr + r[:, None] * I_ + ns[None, :],
+             tl.clamp(act / s[:, None], -448.0, 448.0).to(a2_ptr.dtype.element_ty),
+             mask=valid[:, None])
+    tl.store(a2s_ptr + r * NBK + pid_n, s, mask=valid)
+
+
+@triton.jit
+def _gemm2_fused(
+    a_ptr, a2s_ptr, w_ptr, sf_ptr, gs_ptr, sid_ptr, ntp_ptr, eid_ptr, rw_ptr, out_ptr,
+    npair,
+    N: tl.constexpr, K: tl.constexpr, TOPK: tl.constexpr, NBK: tl.constexpr,
+    FP8W: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+):
+    """Down GEMM, per-K-block row scale inside the k-loop, sid-keyed partials
+    consumed by _combine (deterministic; see finalize note at top of file)."""
+    pid = tl.program_id(0)
+    tiles_n = N // BN
+    pid_m = pid // tiles_n
+    pid_n = pid % tiles_n
+    if pid_m * BM >= tl.load(ntp_ptr):
+        return
+    e = tl.load(eid_ptr + pid_m)
+    if e < 0:
+        return
+    r = pid_m * BM + tl.arange(0, BM)
+    sid = tl.load(sid_ptr + r)
+    valid = sid < npair
+    ns = pid_n * BN + tl.arange(0, BN)
+    acc = tl.zeros((BM, BN), dtype=tl.float32)
+    for kb in range(0, K // BK):
+        kc = kb * BK + tl.arange(0, BK)
+        a = tl.load(a_ptr + r[:, None] * K + kc[None, :])
+        s_kb = tl.load(a2s_ptr + r * NBK + (kb * BK) // 128, mask=valid, other=0.0)
+        if FP8W:
+            w8 = tl.load(w_ptr + (e * N + ns[:, None]) * K + kc[None, :])
+        else:
+            j = kb * (BK // 2) + tl.arange(0, BK // 2)
+            packed = tl.load(w_ptr + (e * N + ns[:, None]) * (K // 2) + j[None, :])
+            sfb = tl.load(sf_ptr + (e * N + ns[:, None]) * (K // 16)
+                          + (kb * (BK // 16) + tl.arange(0, BK // 16))[None, :])
+            flag = ((sfb.to(tl.int32) >> 7) & 1).to(tl.uint8)
+            sfv = (sfb & 0x7F).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+            sf8 = tl.reshape(tl.broadcast_to(sfv[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
+            f8 = tl.reshape(tl.broadcast_to(flag[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2))
+            lo, hi = _decode_prmt(packed, f8)
+            lo = (lo.to(tl.float32) * sf8).to(tl.float8e4nv)
+            hi = (hi.to(tl.float32) * sf8).to(tl.float8e4nv)
+            w8 = tl.interleave(lo, hi)
+        acc += tl.dot(a, tl.trans(w8)) * s_kb[:, None]
+    acc = acc * tl.load(gs_ptr + e)
+    rw = tl.load(rw_ptr + sid, mask=valid, other=0.0)
+    # Per-pair BF16 partial row keyed by sid (see _w4a8_gemm mode 1); the
+    # fixed-k-order _combine replaces the old bf16 atomic finalize.
+    tl.store(out_ptr + sid[:, None] * N + ns[None, :],
+             (acc * rw[:, None]).to(out_ptr.dtype.element_ty),
+             mask=valid[:, None])
+
+
+@triton.jit
+def _decode_w8(w_ptr, sf_ptr, out_ptr, n_rows, K: tl.constexpr,
+               BR: tl.constexpr, BLK: tl.constexpr):
+    """One-shot NVFP4->FP8 decode of a whole [rows, K/2] x [rows, K/16] weight
+    stack (rows = E*R flattened); identical elementwise math to the in-GEMM
+    decode, so cached bytes are bit-exact with the FP4 path."""
+    pr = tl.program_id(0)
+    pk = tl.program_id(1)
+    rows = pr * BR + tl.arange(0, BR)
+    rmask = rows < n_rows
+    rk = pk * BLK + tl.arange(0, BLK)
+    j = pk * (BLK // 2) + tl.arange(0, BLK // 2)
+    packed = tl.load(w_ptr + rows[:, None] * (K // 2) + j[None, :],
+                     mask=rmask[:, None], other=0)
+    sfb = tl.load(sf_ptr + rows[:, None] * (K // 16)
+                  + (pk * (BLK // 16) + tl.arange(0, BLK // 16))[None, :],
+                  mask=rmask[:, None], other=0).to(tl.int32)
+    flag = ((sfb >> 7) & 1).to(tl.uint8)
+    sf = (sfb & 0x7F).to(tl.uint8).to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    sf8 = tl.reshape(tl.broadcast_to(sf[:, :, None], (BR, BLK // 16, 8)), (BR, BLK // 2))
+    f8 = tl.reshape(tl.broadcast_to(flag[:, :, None], (BR, BLK // 16, 8)), (BR, BLK // 2))
+    lo, hi = _decode_prmt(packed, f8)
+    lo = (lo.to(tl.float32) * sf8).to(tl.float8e4nv)
+    hi = (hi.to(tl.float32) * sf8).to(tl.float8e4nv)
+    tl.store(out_ptr + rows[:, None] * K + rk[None, :],
+             tl.interleave(lo, hi), mask=rmask[:, None])
+
+
+def build_fp8_cache(w13, w13_sf, w2, w2_sf):
+    """Decode packed-NVFP4 weights to plain FP8 once (2x the bytes, no scales).
+
+    GEMMs run bit-identical FP8 dots on cached weights, removing the per-tile
+    PRMT/cvt decode and its register->smem layout conversion. Caller keeps the
+    cache alive with the weights (it is keyed on their storage)."""
+    e, two_i, kh = w13.shape
+    h, ih = w2.shape[1], w2.shape[2] * 2
+    out13 = torch.empty(e, two_i, kh * 2, dtype=_FP8, device=w13.device)
+    out2 = torch.empty(e, h, ih, dtype=_FP8, device=w2.device)
+    for w, sf, o, K in ((w13, w13_sf, out13, kh * 2), (w2, w2_sf, out2, ih)):
+        rows = w.shape[0] * w.shape[1]
+        blk = min(128, K)
+        _decode_w8[(triton.cdiv(rows, 32), K // blk)](
+            w.view(torch.uint8), sf.view(torch.int8), o, rows, K=K,
+            BR=32, BLK=blk, num_warps=4)
+    return out13, out2
+
+
+def allocate_workspace(num_tokens, hidden_size, intermediate_size, num_experts,
+                       top_k, device):
+    device = torch.device(device)
+    block_m = _select(num_tokens, top_k, num_experts)[0]
+    npair = num_tokens * top_k
+    cap = npair + (num_experts + 1) * (block_m - 1)
+    cap = (cap + 3) // 4 * 4
+    eblocks = triton.cdiv(cap, block_m)
+    z = torch.zeros  # convenience
+    ws = {
+        "cap": cap,
+        "sorted": z(cap, dtype=torch.int32, device=device),
+        "expert_ids": z(eblocks, dtype=torch.int32, device=device),
+        "ntp": z(1, dtype=torch.int32, device=device),
+        "cumsum": z(num_experts + 1, dtype=torch.int32, device=device),
+        "a8": z(cap, hidden_size, dtype=_FP8, device=device),
+        "a_s": z(cap, dtype=torch.float32, device=device),
+        "inter": z(cap, 2 * intermediate_size, dtype=_INTERDT[os.environ.get("SGLANG_SM12X_W4A8_INTER", "bf16")], device=device),
+        "a2": z(cap, intermediate_size, dtype=_FP8, device=device),
+        "a2_s": z(cap, dtype=torch.float32, device=device),
+        # per-(row, 128-col-block) activation scales for the fused path
+        "a2_s2": z(cap, intermediate_size // 128, dtype=torch.float32,
+                   device=device),
+        # per-pair GEMM2 partials (mode 1) -> _combine; bf16, [npair, hidden].
+        "part": torch.empty(npair, hidden_size, dtype=torch.bfloat16,
+                            device=device),
+    }
+    return ws
+
+
+def _align(topk_ids, num_experts, block, ws):
+    return moe_align_block_size(topk_ids.int(), block, num_experts)
+
+
+def run_moe_w4a8(hidden_states, topk_ids, topk_weights, w13, w13_sf, w13_gs,
+                 w2, w2_sf, w2_gs, workspace=None, fp8_cache=None):
+    t, h = hidden_states.shape
+    e, two_i, _ = w13.shape
+    i = w2.shape[2] * 2
+    topk = topk_ids.shape[1]
+    dev = hidden_states.device
+    npair = t * topk
+    bm, cfg1, cfg2, fused = _select(t, topk, e)
+    if w13_gs.ndim == 1:
+        w13_gs = torch.stack([w13_gs, w13_gs], 1)
+    ws = workspace if workspace is not None else allocate_workspace(
+        t, h, i, e, topk, dev)
+    # fp8_cache=(w13_8, w2_8) from build_fp8_cache: bit-identical, no in-loop
+    # decode, but streams 2x the weight bytes -- only wins once the per-tile
+    # decode tax outweighs the extra traffic. Measured crossover on RTX PRO
+    # 6000 fused path: neutral at tpe=40 (T=2048), -29% at tpe=80 (T=4096);
+    # gate default is _FPCACHE_MIN_TPE=48 tokens/expert.
+    w13_8, w2_8 = fp8_cache if fp8_cache is not None else (None, None)
+    _gate = t * topk >= _FPCACHE_MIN_TPE * e
+    fp8w1 = w13_8 is not None and _gate
+    fp8w2 = w2_8 is not None and _gate
+    global _ONE
+    if _ONE is None or _ONE.device != dev:
+        _ONE = torch.ones((), dtype=torch.float32, device=dev)
+
+    x8, x_s = ws["a8"], ws["a_s"]
+    _row_quant[(t,)](hidden_states, x8[:t], x_s[:t], n_cols=h,
+                     BK=triton.next_power_of_2(h), num_warps=8)
+
+    sids, eids, ntp = _align(topk_ids.int(), e, bm, ws)
+    rp = sids.numel()
+    tiles = rp // bm
+    a2 = ws["a2"][:rp]
+    part = ws["part"] if ws["part"].shape[0] >= npair else torch.empty(
+        npair, h, dtype=torch.bfloat16, device=dev
+    )
+    ids_flat = topk_ids.reshape(-1)
+
+    def _finalize():
+        out = torch.empty(t, h, dtype=torch.bfloat16, device=dev)
+        _combine[(t, h // _COMBINE_BN)](part, ids_flat, out, e, TOPK=topk,
+                                        N=h, BN=_COMBINE_BN, num_warps=4)
+        return out
+
+    if fused:
+        nbf = i // 128
+        a2s2 = ws["a2_s2"][:rp]
+        bkf1, nwf1, nsf1 = _FUSED1_ENV
+        bn2f, bk2f, nw2f, ns2f = _FUSED2_ENV or (
+            (256, 128, 8, 2) if fp8w2 else (128, 128, 4, 2))
+        _gemm1_fused[(tiles * nbf,)](
+            x8, x_s, (w13_8 if fp8w1 else w13).view(torch.uint8 if not fp8w1 else torch.float8_e4m3fn),
+            w13_sf.view(torch.int8), w13_gs,
+            sids, ntp, eids, a2, a2s2, npair,
+            I_=i, K=h, TOPK=topk, NBK=nbf, FP8W=fp8w1, BM=bm, BN=128, BK=bkf1,
+            num_warps=nwf1, num_stages=nsf1)
+        _gemm2_fused[(tiles * (h // bn2f),)](
+            a2, a2s2, (w2_8 if fp8w2 else w2).view(torch.uint8 if not fp8w2 else torch.float8_e4m3fn),
+            w2_sf.view(torch.int8),
+            w2_gs if w2_gs.ndim == 0 else w2_gs.view(-1),
+            sids, ntp, eids, topk_weights, part, npair,
+            N=h, K=i, TOPK=topk, NBK=nbf, FP8W=fp8w2, BM=bm, BN=bn2f, BK=bk2f,
+            num_warps=nw2f, num_stages=ns2f)
+        return _finalize()
+
+    inter, a2_s = ws["inter"][:rp], ws["a2_s"][:rp]
+    bn1, bk1, nw1, ns1 = cfg1
+    bn2, bk2, nw2, ns2 = cfg2
+    _w4a8_gemm[(tiles * (2 * i // bn1),)](
+        x8, x_s, (w13_8 if fp8w1 else w13).view(torch.uint8 if not fp8w1 else torch.float8_e4m3fn),
+        w13_sf.view(torch.int8), _ONE,
+        sids, ntp, eids, topk_weights, inter, npair,
+        N=2 * i, K=h, TOPK=topk, GATED=False, OUT_MODE=0, FP8W=fp8w1,
+        BM=bm, BN=bn1, BK=bk1, num_warps=nw1, num_stages=ns1)
+
+    _act_quant[(triton.cdiv(rp, 8),)](
+        inter, inter[:, i:], w13_gs, sids, eids, ntp, a2, a2_s, npair,
+        K=i, TOPK=topk, GSC=True, BM=8, GBM=bm,
+        BK=triton.next_power_of_2(i), num_warps=4)
+
+    _w4a8_gemm[(tiles * (h // bn2),)](
+        a2, a2_s, (w2_8 if fp8w2 else w2).view(torch.uint8 if not fp8w2 else torch.float8_e4m3fn),
+        w2_sf.view(torch.int8),
+        w2_gs if w2_gs.ndim == 0 else w2_gs.view(-1),
+        sids, ntp, eids, topk_weights, part, npair,
+        N=h, K=i, TOPK=topk, GATED=False, OUT_MODE=1, FP8W=fp8w2,
+        BM=bm, BN=bn2, BK=bk2, num_warps=nw2, num_stages=ns2)
+    return _finalize()
