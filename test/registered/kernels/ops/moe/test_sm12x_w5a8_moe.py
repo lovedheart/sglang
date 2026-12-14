@@ -398,6 +398,75 @@ class TestRunner:
         torch.cuda.synchronize()
         assert torch.equal(out, eager)
 
+    @staticmethod
+    def _plan_signature(plan):
+        """The path-independent facts a plan encodes: the tile words it hands the
+        cubin, the rows the slots occupy (as a multiset, because the fused kernel
+        picks intra-expert order with atomics), the weight riding on each slot,
+        and the token rows the stream gathers. Two builders may permute slots
+        inside an expert and still agree on all of it."""
+        slot_row = plan.slot_row.long()
+        return (
+            plan.counts.cpu(),
+            plan.tiles.cpu(),
+            torch.sort(plan.map[plan.map >= 0].cpu())[0],
+            torch.sort(slot_row.cpu())[0],
+            plan.sorted_weights.cpu()[slot_row.cpu()],
+            torch.sort(plan.sorted_rows_perm.cpu()[plan.valid_rows.cpu()])[0],
+        )
+
+    def test_fused_prep_matches_torch_pipeline(self):
+        """The fused single-launch builder must hand the GEMMs the same plan the
+        ~20-op torch pipeline builds. Compared through the runner as well, which
+        is the only check that the row assignment, the tile words and the sorted
+        weights stay mutually consistent -- and it must reach the same answer
+        bit for bit, since each sorted row is computed from its own slot."""
+        from sglang.kernels.ops.moe import sm12x_w5a8_moe
+        from sglang.kernels.ops.moe.sm12x_w5a8_moe import _FUSED_PREP_MAX_SLOTS
+
+        dispatch, quant_info, cfg, _ = self._case(seed=23)
+        ids = dispatch.topk_output.topk_ids
+        weights = dispatch.topk_output.topk_weights
+        a = w5a8_group_prep(ids, weights, self.E, fused=True)
+        b = w5a8_group_prep(ids, weights, self.E, fused=False)
+        for x, y in zip(self._plan_signature(a), self._plan_signature(b)):
+            assert torch.equal(x, y)
+
+        # Past the fused clamp the default dispatch must hand over to the torch
+        # pipeline; check both the parity there and the dispatch choice itself,
+        # or the large-batch path would never be exercised.
+        g = torch.Generator(device="cpu").manual_seed(31)
+        big_slots = _FUSED_PREP_MAX_SLOTS + self.TOPK
+        big_ids = (
+            torch.randint(0, self.E, (big_slots // self.TOPK, self.TOPK), generator=g)
+            .to("cuda")
+            .to(torch.int32)
+        )
+        big_w = torch.rand(big_ids.shape, generator=g).to("cuda").float()
+        big = [w5a8_group_prep(big_ids, big_w, self.E, fused=f) for f in (True, False)]
+        big.append(w5a8_group_prep(big_ids, big_w, self.E))  # default dispatch
+        for x, y in zip(self._plan_signature(big[0]), self._plan_signature(big[1])):
+            assert torch.equal(x, y)
+        # The default must pick the torch builder here. Compare the unsorted
+        # placement: the fused kernel orders slots inside an expert by atomic
+        # arrival, so bit-equality with the stable torch order means it sat out.
+        assert torch.equal(big[2].slot_row, big[1].slot_row)
+        assert not torch.equal(big[0].slot_row, big[1].slot_row)
+
+        real = w5a8_group_prep
+        out = {}
+        try:
+            for arm in (True, False):
+                sm12x_w5a8_moe.w5a8_group_prep = lambda *_, fused=arm, **kw: real(
+                    *_, **{**kw, "fused": fused}
+                )
+                out[arm] = fused_experts_none_to_sm12x_w5a8(
+                    dispatch, quant_info, cfg
+                ).hidden_states
+        finally:
+            sm12x_w5a8_moe.w5a8_group_prep = real
+        assert torch.equal(out[True], out[False])
+
     def test_runner_zero_router_weight_matches_reference(self):
         """The router weight rides in gemm2's activation scale, so a zero weight
         makes that row's scale zero -- a value the activation scale alone never

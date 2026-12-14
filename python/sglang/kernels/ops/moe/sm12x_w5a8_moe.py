@@ -4,6 +4,8 @@ from typing import TYPE_CHECKING
 
 import msgspec
 import torch
+import triton
+import triton.language as tl
 
 from sglang.kernels.jit.utils import cache_once, load_jit
 from sglang.kernels.kernel_api_logging import debug_kernel_api
@@ -208,12 +210,178 @@ class W5A8GroupPlan(msgspec.Struct):
     row_count: int  # tiles_cap * BM (sorted-stream rows)
 
 
+# ===== fused routing -> plan build (one launch) =====
+#
+# The torch pipeline below spends ~20 tiny kernels over <= 6400 elements: on
+# RTX PRO 6000 that is 62.7 us of a 128 us MoE layer at T=1, i.e. more than both
+# GEMMs together (27.5 us), and it barely grows with batch (97.5 us at T=256)
+# because it is launch-latency bound. One CTA can own the whole build -- the
+# expert histogram, the tile prefix sums, the per-tile expert lookup and the
+# slot placement all fit in registers for E <= 1024 -- so the launch count drops
+# to 1. Same shape as sm12x_mxfp6_moe._moe_align_kernel, whose comment records
+# the identical finding for the W6A8 arm.
+#
+# One CTA is also what bounds it: the fused build costs ~5 ns per slot on top of
+# a ~10.5 us launch floor, while the torch pipeline pays ~60 us of launch
+# overhead and stays roughly flat at 60-117 us across the whole range (measured
+# on the RTX 5060 Ti, Flash-Next shape E=512/top-10/BM=16, graph-timed):
+#   slots        10     2560    10240    20480    40960   163840
+#   fused us     10.8     21.7     59.9    112.8    217.0    850.1
+#   torch us     60.1     88.4    109.0    111.4    107.3    138.7
+# So the win is ~85% at decode, ~45% at 10k slots, and gone near 20k; the clamp
+# below keeps the fused path on the winning side of that crossover.
+
+
+@triton.jit
+def _w5a8_prep_kernel(
+    IDS,  # [n] int32 expert id per slot
+    WT,  # [n] fp32 router weight per slot
+    HIST,  # [EB] int32 expert histogram, zeroed by the caller
+    FILL,  # [EB] int32 per-expert fill counters, zeroed by the caller
+    SCR,  # [2*EB] int32 scratch: first tile | inclusive tile end
+    MAP,  # [tiles_cap] int32 out, pre-filled -1 (spare tiles keep it)
+    SLOT_ROW,  # [n] int32 out: flat slot -> its row in the sorted stream
+    PERM,  # [rows] int32 out: sorted row -> token row (padding keeps 0)
+    VALID,  # [rows] int8 out: real (1) vs padding (0) row
+    SW,  # [rows] fp32 out: router weight in sorted order (padding keeps 0)
+    COUNTS,  # [E] int64 out
+    TILES,  # [E] int64 out
+    n,
+    E,
+    tiles_cap,
+    rows,
+    topk,
+    BM: tl.constexpr,
+    EB: tl.constexpr,
+    LOG_E: tl.constexpr,
+    CHUNK: tl.constexpr,
+):
+    offs = tl.arange(0, CHUNK)
+    eb = tl.arange(0, EB)
+    for i0 in range(0, n, CHUNK):
+        m = i0 + offs < n
+        tl.atomic_add(HIST + tl.load(IDS + i0 + offs, mask=m, other=0), 1, mask=m)
+    tl.debug_barrier()
+    cnt = tl.load(HIST + eb, mask=eb < E, other=0)
+    tl.store(COUNTS + eb, cnt.to(tl.int64), mask=eb < E)
+    tiles = tl.where(eb < E, (cnt + BM - 1) // BM, 0)
+    tl.store(TILES + eb, tiles.to(tl.int64), mask=eb < E)
+    tend = tl.cumsum(tiles)  # inclusive over lanes 0..EB-1; lanes >= E are 0
+    tl.store(SCR + eb, tend - tiles, mask=eb < E)  # expert's first tile
+    tl.store(SCR + E + eb, tend, mask=eb < E)
+    real_tiles = tl.max(tend)
+    tl.debug_barrier()
+    # map[b] = expert << 16 | b * BM, expert = first e with tile_end[e] > b.
+    for b0 in range(0, tiles_cap, CHUNK):
+        bs = b0 + offs
+        lo = tl.zeros((CHUNK,), dtype=tl.int32)
+        hi = tl.full((CHUNK,), E, dtype=tl.int32)
+        for _ in tl.static_range(LOG_E):
+            # clamp: lo == hi == E (b past the last real tile) would read
+            # SCR[E+E], one element past the scratch; such tiles keep -1.
+            mid = tl.minimum((lo + hi) // 2, E - 1)
+            right = tl.load(SCR + E + mid) <= bs
+            lo = tl.where(right, mid + 1, lo)
+            hi = tl.where(right, hi, mid)
+        e = tl.minimum(lo, E - 1)
+        tl.store(
+            MAP + bs,
+            (e << 16) | (bs * BM),
+            mask=(bs < tiles_cap) & (bs < real_tiles),
+        )
+    for i0 in range(0, n, CHUNK):
+        m = i0 + offs < n
+        idx = tl.load(IDS + i0 + offs, mask=m, other=0)
+        # The fill counter hands out intra-expert ranks in whatever order the
+        # atomics arrive, which is not slot order. That is invisible downstream:
+        # every sorted row is computed from its own slot's A row, so permuting
+        # slots inside an expert leaves each GEMM output row bit-identical.
+        r = tl.atomic_add(FILL + idx, 1, mask=m)
+        row = tl.load(SCR + idx, mask=m, other=0) * BM + r
+        # Unlike the TMA path, where a row past the bucket only disables a load,
+        # these are stores: a caller whose tiles_cap under-bounds the batch would
+        # write out of bounds. Drop such slots instead (their tokens are lost,
+        # which is a wrong answer, not memory corruption).
+        ok = m & (row < rows)
+        tl.store(SLOT_ROW + i0 + offs, row, mask=m)
+        tl.store(PERM + row, (i0 + offs) // topk, mask=ok)
+        tl.store(VALID + row, tl.full((CHUNK,), 1, tl.int8), mask=ok)
+        tl.store(SW + row, tl.load(WT + i0 + offs, mask=m, other=0.0), mask=ok)
+
+
+# Above this slot count the single CTA's serial histogram + placement sweep costs
+# more than the torch pipeline's ~20 launches; see the crossover table above.
+_FUSED_PREP_MAX_SLOTS = 16384
+
+
+def _w5a8_group_prep_fused(
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    E: int,
+    BM: int,
+    tiles_cap: int,
+    n: int,
+    topk: int,
+) -> W5A8GroupPlan:
+    """Single-launch build of the plan; see :func:`w5a8_group_prep`."""
+    device = ids.device
+    rows = tiles_cap * BM
+    eb = triton.next_power_of_2(max(E, 2))
+    # one zeroed scratch for both counters (a single memset launch); the
+    # sentinel and padding fills ride torch.full / torch.zeros
+    z = torch.zeros(2 * eb, dtype=torch.int32, device=device)
+    scr = torch.empty(2 * eb, dtype=torch.int32, device=device)
+    map_ = torch.full((tiles_cap,), -1, dtype=torch.int32, device=device)
+    slot_row = torch.empty(n, dtype=torch.int32, device=device)
+    perm = torch.zeros(rows, dtype=torch.int32, device=device)
+    valid = torch.zeros(rows, dtype=torch.int8, device=device)
+    sw = torch.zeros(rows, dtype=torch.float32, device=device)
+    counts = torch.empty(E, dtype=torch.int64, device=device)
+    tiles = torch.empty(E, dtype=torch.int64, device=device)
+    _w5a8_prep_kernel[(1,)](
+        ids,
+        weights,
+        z,
+        z[eb:],
+        scr,
+        map_,
+        slot_row,
+        perm,
+        valid,
+        sw,
+        counts,
+        tiles,
+        n,
+        E,
+        tiles_cap,
+        rows,
+        topk,
+        BM=BM,
+        EB=eb,
+        LOG_E=eb.bit_length(),
+        CHUNK=2048,
+        num_warps=8,
+    )
+    return W5A8GroupPlan(
+        sorted_rows_perm=perm,
+        slot_row=slot_row,
+        valid_rows=valid.view(torch.bool),
+        sorted_weights=sw,
+        counts=counts,
+        tiles=tiles,
+        map=map_,
+        tiles_cap=tiles_cap,
+        row_count=rows,
+    )
+
+
 def w5a8_group_prep(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
     E: int,
     BM: int = _TILE_M,
     tiles_cap: int = 0,
+    fused: bool | None = None,
 ) -> W5A8GroupPlan:
     """Build the sorted-stream routing buffers from (topk_ids, topk_weights).
 
@@ -226,6 +394,15 @@ def w5a8_group_prep(
     (the fused runner does it in ``moe_runner.sm12x_mxfp5``); the returned
     perm/valid mask then scatter those rows and the router weights into the
     sorted stream.
+
+    ``fused`` picks the builder: ``None`` (default) takes the single-launch
+    Triton kernel up to ``_FUSED_PREP_MAX_SLOTS`` slots and the torch pipeline
+    above it, where the single CTA's serial sweep stops beating ~20 launches.
+    The fused kernel assigns intra-expert ranks in atomic-arrival order rather
+    than slot order, so ``sorted_rows_perm`` / ``slot_row`` may differ between
+    two runs of the same batch; the tensors that feed the GEMMs stay consistent
+    with each other, and each sorted row is computed from its own slot's data,
+    so the layer output is unaffected bit for bit.
     """
     device = topk_ids.device
     ids = topk_ids.reshape(-1)
@@ -237,6 +414,23 @@ def w5a8_group_prep(
         # launch error (an all-spare map is a legal no-op, a 0-length one is not).
         tiles_cap = max((n + BM - 1) // BM + min(E, n), 1)
     tpad = tiles_cap * BM
+
+    if fused is None:
+        fused = n <= _FUSED_PREP_MAX_SLOTS
+    if fused:
+        # The Triton kernel reads int32 ids and fp32 weights, which is what the
+        # router produces; anything else is cast rather than special-cased.
+        return _w5a8_group_prep_fused(
+            ids if ids.dtype == torch.int32 else ids.to(torch.int32),
+            topk_weights
+            if topk_weights.dtype == torch.float32
+            else topk_weights.float(),
+            E,
+            BM,
+            tiles_cap,
+            n,
+            topk,
+        )
 
     # bincount() round-trips through the host, which breaks graph capture;
     # scatter_add of ones is device-only and integer sums are order-independent.
