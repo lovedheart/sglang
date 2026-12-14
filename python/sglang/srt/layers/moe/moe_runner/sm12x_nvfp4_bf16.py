@@ -323,19 +323,22 @@ def _w4a8_fp8_cache(quant_info, npair: int, e: int):
     if hit is None and torch.cuda.is_current_stream_capturing():
         return None
     if hit is None:
-        hit = build_fp8_cache(
+        cache = build_fp8_cache(
             quant_info.w13,
             quant_info.w13_sf,
             quant_info.w2,
             quant_info.w2_sf,
             sf_swizzled=True,
         )
+        # (src_w13, src_w2, fp8_w13, fp8_w2): the source refs pin the storage
+        # the data_ptr key refers to, so a key hit always means "same tensors".
+        hit = (quant_info.w13, quant_info.w2, cache)
         _W4A8_FPCACHE[key] = hit
         logger.info(
             "sm12x_nvfp4_bf16 W4A8 arm: built FP8 weight cache (%.2f GB)",
-            sum(t.numel() for t in hit) / 1e9,
+            sum(t.numel() for t in cache) / 1e9,
         )
-    return hit
+    return hit[2]
 
 
 @register_fused_func("none", "sm12x_nvfp4_bf16")
@@ -397,6 +400,7 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
         and t >= w4a8_min
         and i % 128 == 0
         and h % 256 == 0
+        and n13 == 2 * i  # SwiGLU gate|up layout
     )
     if use_w4a8:
         from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import run_moe_w4a8
@@ -413,7 +417,7 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
         # Keep the align histogram in range: padded/offload ids (>= E) carry
         # zero router weight, so clamping them to e-1 changes no output value
         # (the sid-keyed partials they write are exact zeros).
-        ids = torch.where(ids >= 0, ids.clamp(max=e - 1), ids)
+        ids = ids.clamp(min=-1, max=e - 1)
         ws = _workspace(bucket, h, i, n13, e, topk, hidden.device, w4a8=True)
         out = run_moe_w4a8(
             x,
