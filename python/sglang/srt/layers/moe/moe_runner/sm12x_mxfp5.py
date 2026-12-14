@@ -4,9 +4,10 @@ Drives the QMMA cubin pair built offline from ``~/gemm_dev/w5/w5a8.cu`` (entries
 ``w5a8_gemm`` dense / ``w5a8_gemm_grouped`` grouped; loaded by
 ``sglang.kernels.ops.moe.sm12x_w5a8_moe``). Contract: the router output is
 sorted expert-major into a padded row stream (16 rows per tile), both GEMMs
-consume the same sorted stream and tile map, and combine gathers the per-slot
-results back and sums the top-k in slot order (no atomics, so repeats of one
-batch are bit-identical).
+consume the same sorted stream and tile map, the router weight rides in gemm2's
+activation scale (its output is linear in that scale), and combine gathers the
+per-slot results back and sums the top-k in slot order (no atomics, so repeats
+of one batch are bit-identical).
 
 Measured on RTX PRO 6000 (w5/RESULTS.md P2a/P2d, CUDA-graph timing): decode
 gemm1 M1 N1280 K2560 4.26 us, gemm2 M1 N2560 K640 3.51 us; grouped T60
@@ -149,14 +150,27 @@ def fused_experts_none_to_sm12x_w5a8(
     inter = torch.nn.functional.silu(c1[:, :i].float()) * c1[:, i:].float()
     a2_u8, a2_s = _quant_e4m3_rows(inter)
 
+    # Fold the router weight into gemm2's activation scale rather than into the
+    # combine: the GEMM output is linear in a_s, so weighting here costs one
+    # multiply per (row, group) instead of an elementwise multiply over an
+    # [n, H] fp32 temporary. Padding rows carry weight 0, so they stay inert.
     c2 = torch.zeros(tpad, h, dtype=torch.bfloat16, device=dev)
     w5a8_moe_grouped(
-        a2_u8, quant_info.w2, c2, a2_s, quant_info.w2_e8, plan.map, h, i, None, None, 1
+        a2_u8,
+        quant_info.w2,
+        c2,
+        a2_s * plan.sorted_weights.unsqueeze(-1),
+        quant_info.w2_e8,
+        plan.map,
+        h,
+        i,
+        None,
+        None,
+        1,
     )
 
     # Gather each slot's row and sum the top-k in fixed slot order: accumulating
     # into the token rows with index_add_ instead would make the result depend on
     # atomic arrival order, so identical inputs would not repeat bit-for-bit.
-    weights = topk_weights.reshape(-1, 1).float()
-    out = (c2[slot_row].float() * weights).view(t, topk, h).sum(1)
+    out = c2[slot_row].view(t, topk, h).sum(1, dtype=torch.float32)
     return StandardCombineInput(hidden_states=out.to(torch.bfloat16))

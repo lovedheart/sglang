@@ -266,7 +266,7 @@ class TestRunner:
     REL_TOL = 3e-2
     REPEATS = 10
 
-    def _case(self, seed=5):
+    def _case(self, seed=5, zero_slot=None):
         g = torch.Generator(device="cpu").manual_seed(seed)
         T, E, topk, n, k = self.T, self.E, self.TOPK, self.N, self.K
         W13 = torch.randn(E, n, k, generator=g, dtype=torch.float64)
@@ -277,6 +277,8 @@ class TestRunner:
         topk_weights = (
             torch.softmax(logits, 1).gather(1, topk_ids.cpu()).to("cuda").float()
         )
+        if zero_slot is not None:
+            topk_weights[zero_slot] = 0.0
 
         b13, b13_e8, b2, b2_e8, w13q, w2q = [], [], [], [], [], []
         for e in range(E):
@@ -395,3 +397,15 @@ class TestRunner:
         graph.replay()
         torch.cuda.synchronize()
         assert torch.equal(out, eager)
+
+    def test_runner_zero_router_weight_matches_reference(self):
+        """The router weight rides in gemm2's activation scale, so a zero weight
+        makes that row's scale zero -- a value the activation scale alone never
+        takes (_quant_e4m3_rows floors it at 1e-12). A zero scale must still
+        yield an exact zero contribution: if the kernel ever derived anything
+        from a_s, this is where the row turns into NaN or garbage."""
+        dispatch, quant_info, cfg, ref = self._case(seed=17, zero_slot=(3, 0))
+        out = fused_experts_none_to_sm12x_w5a8(dispatch, quant_info, cfg).hidden_states
+        assert torch.isfinite(out).all()
+        rel = _rel_l2(out.double(), ref)
+        assert rel <= self.REL_TOL, rel
