@@ -1823,6 +1823,15 @@ class Envs:
     # safe margin, but the W4A4 arm quantizes activations (slightly less
     # accurate), so enabling it stays a deliberate accuracy tradeoff.
     SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS = EnvInt(0)
+    # With --moe-runner-backend sm12x_nvfp4_bf16, route batches with at least
+    # this many tokens through the SM120 W4A8 Triton kernel (FP8-e4m3
+    # activations over the same NVFP4 weights, canonical swizzled scales)
+    # instead of W4A16.  ~3x faster than W4A16 at prefill sizes, ~2x slower
+    # in decode; E_rel ~5.6e-2 is ~3x below W4A4's, so the arm is checked
+    # before the W4A4 one (accuracy-first when both are enabled).  0
+    # (default) disables it.  Large batches also engage the kernel's FP8
+    # weight cache (tokens/expert >= 48), which removes the FP4 decode tax.
+    SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS = EnvInt(0)
     # With --moe-runner-backend sm12x_nvfp4_bf16 and MXFP6-quantized weights
     # on the layer, route batches of at least this many tokens through the
     # W6A8 grouped kernel (FP8-e4m3 activations, 1x128 FP32 scales).  The
