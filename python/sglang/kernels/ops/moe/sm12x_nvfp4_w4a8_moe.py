@@ -717,8 +717,9 @@ def build_fp8_cache(w13, w13_sf, w2, w2_sf, sf_swizzled=False, stacks=("w13", "w
     ``sf_swizzled=True`` reads the canonical 128x4-swizzled, pad128 scale
     payload (see ``swizzle_blockscale``) instead of the raw linear layout.
     ``stacks`` selects which stacks to decode; skipped entries come back as
-    None and keep the in-loop FP4 decode. GEMM1 carries most of the win, so
-    stacks=("w13",) trades 1/3 of the cache bytes for a small latency loss."""
+    None and keep the in-loop FP4 decode. stacks=("w13",) costs 2/3 of the
+    bytes for ~38% of the win (T=4096, tpe=80: 2733->2574 of 2733->2311 us;
+    post-H2 the w2 decode is no longer negligible)."""
     e, two_i, kh = w13.shape
     h, ih = w2.shape[1], w2.shape[2] * 2
     assert kh * 2 % 128 == 0 and ih % 128 == 0, (

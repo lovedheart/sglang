@@ -304,6 +304,24 @@ def _pad_rows(x: torch.Tensor, rows: int, dtype: torch.dtype, pad_value: float):
 _W4A8_FPCACHE: dict[tuple, tuple] = {}
 
 
+def fp8_cache_stacks(mode: str):
+    """Parse SGLANG_SM12X_W4A8_FPCACHE_MODE (shared by both sm12x runner
+    arms): returns the stacks to pre-decode, or None for cache-off.
+    Unknown values RAISE -- a typo must not silently pick the most
+    VRAM-expensive option (3*E*I*H bytes per MoE layer)."""
+    m = mode.strip().lower()
+    if m in ("", "0", "off", "none"):
+        return None
+    if m == "w13":
+        return ("w13",)
+    if m == "both":
+        return ("w13", "w2")
+    raise ValueError(
+        f"SGLANG_SM12X_W4A8_FPCACHE_MODE: unrecognized value {mode!r} "
+        '(expected "off", "w13" or "both")'
+    )
+
+
 def _w4a8_fp8_cache(quant_info, npair: int, e: int):
     """FP8 weight cache for the W4A8 arm (sm12x_nvfp4_w4a8_moe.build_fp8_cache):
     bit-identical pre-decoded weights that remove the in-loop FP4 decode.
@@ -316,12 +334,11 @@ def _w4a8_fp8_cache(quant_info, npair: int, e: int):
         build_fp8_cache,
     )
 
-    mode = envs.SGLANG_SM12X_W4A8_FPCACHE_MODE.get().strip().lower()
-    if mode in ("0", "off", "none"):
+    stacks = fp8_cache_stacks(envs.SGLANG_SM12X_W4A8_FPCACHE_MODE.get())
+    if stacks is None:
         return None
     if npair < _FPCACHE_MIN_TPE * e:
         return None
-    stacks = ("w13",) if mode == "w13" else ("w13", "w2")
     key = (quant_info.w13.data_ptr(), quant_info.w2.data_ptr(), stacks)
     hit = _W4A8_FPCACHE.get(key)
     if hit is None and torch.cuda.is_current_stream_capturing():

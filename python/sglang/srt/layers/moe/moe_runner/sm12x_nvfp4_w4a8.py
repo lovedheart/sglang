@@ -27,6 +27,7 @@ from sglang.srt.layers.moe.moe_runner.base import MoeQuantInfo, register_fused_f
 from sglang.srt.layers.moe.moe_runner.sm12x_nvfp4_bf16 import (
     _map_to_bucket,
     _pad_rows,
+    fp8_cache_stacks,
 )
 
 if TYPE_CHECKING:
@@ -38,20 +39,21 @@ logger = logging.getLogger(__name__)
 _WORKSPACE_CACHE: dict[tuple, dict] = {}
 
 # Opt-in pre-decoded FP8 weight cache (2x FP4 weight bytes, bit-identical
-# math; ~1.2-1.4x faster GEMMs because the FP4 decode leaves the k-loop).
-# Mode = SGLANG_SM12X_W4A8_FPCACHE_MODE ("off" default; "both" decodes
-# both stacks, "w13" gate|up only) -- shared with the bf16 runner. run_moe_w4a8 additionally gates the cache by tokens-per-expert
-# (kernel constant _FPCACHE_MIN_TPE=64), so small-batch calls stay on the
-# fused decode path; large-batch calls (T>=4096 at E=512/topk=10) measure
-# ~1.3-1.7x faster GEMMs.
-_FPCACHE_MODE = envs.SGLANG_SM12X_W4A8_FPCACHE_MODE.get().strip().lower()
-_FPCACHE_OFF = _FPCACHE_MODE == "off"
-_FPCACHE_STACKS = ("w13",) if _FPCACHE_MODE == "w13" else ("w13", "w2")
+# math; -23% prefill at tokens/expert=80 post-H2, RTX PRO 6000). Mode =
+# SGLANG_SM12X_W4A8_FPCACHE_MODE, parsed per call by the shared strict
+# fp8_cache_stacks ("off" default; "both"/"w13" opt in; typos raise).
+# Like the bf16 arm, we only BUILD once tokens-per-expert clears the
+# kernel gate (_FPCACHE_MIN_TPE=64), so a decode-only workload never
+# allocates the cache at all.
 _FPCACHE_BY_WEIGHT: dict[tuple, tuple] = {}
 
 
-def _fp8_cache(quant_info):
-    key = (quant_info.w13.data_ptr(), quant_info.w2.data_ptr(), _FPCACHE_STACKS)
+def _fp8_cache(quant_info, stacks, npair: int, e: int):
+    from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import _FPCACHE_MIN_TPE
+
+    if stacks is None or npair < _FPCACHE_MIN_TPE * e:
+        return None
+    key = (quant_info.w13.data_ptr(), quant_info.w2.data_ptr(), stacks)
     hit = _FPCACHE_BY_WEIGHT.get(key)
     if hit is None and torch.cuda.is_current_stream_capturing():
         return None  # never allocate the cache inside graph capture
@@ -64,7 +66,7 @@ def _fp8_cache(quant_info):
             quant_info.w2,
             quant_info.w2_sf,
             sf_swizzled=True,
-            stacks=_FPCACHE_STACKS,
+            stacks=stacks,
         )
         # Source refs pin the storage the data_ptr key names, so a key hit
         # always refers to the same live weight tensors.
@@ -175,7 +177,13 @@ def fused_experts_none_to_sm12x_nvfp4_w4a8(
         quant_info.w2_sf,
         quant_info.w2_gs,
         workspace=_workspace(bucket, h, i, e, topk, hidden.device),
-        fp8_cache=None if _FPCACHE_OFF else _fp8_cache(quant_info),
+        # bucket (not t): the padded launch is what the kernel's tpe gate sees
+        fp8_cache=_fp8_cache(
+            quant_info,
+            fp8_cache_stacks(envs.SGLANG_SM12X_W4A8_FPCACHE_MODE.get()),
+            bucket * topk,
+            e,
+        ),
         sf_swizzled=True,
     )
     return StandardCombineInput(hidden_states=out[:t])
