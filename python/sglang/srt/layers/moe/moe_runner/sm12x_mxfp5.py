@@ -39,8 +39,6 @@ if TYPE_CHECKING:
         StandardDispatchOutput,
     )
 
-_E4M3_MAX = 448.0
-
 
 @dataclass
 class Sm12xW5A8MoeQuantInfo(MoeQuantInfo):
@@ -56,16 +54,6 @@ class Sm12xW5A8MoeQuantInfo(MoeQuantInfo):
     w13_e8: torch.Tensor  # uint8 [E, 2I/32, H/32]
     w2: torch.Tensor  # uint8 [E, H, 5I/8]
     w2_e8: torch.Tensor  # uint8 [E, H/32, I/32]
-
-
-def _quant_e4m3_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """e4m3 per-1x128 amax/448 quant. Zero (padding) rows quantize to zeros,
-    which the kernel turns into zero outputs that combine drops."""
-    m, k = x.shape
-    g = x.view(m, k // 128, 128)
-    s = (g.abs().amax(-1, keepdim=True) / _E4M3_MAX).clamp_(min=1e-12)
-    q = (g / s).to(torch.float8_e4m3fn)
-    return q.view(m, k).view(torch.uint8), s.squeeze(-1).float()
 
 
 @register_fused_func("none", "sm12x_mxfp5")

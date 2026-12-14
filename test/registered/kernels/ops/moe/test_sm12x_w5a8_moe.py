@@ -18,6 +18,7 @@ if not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12,
     pytest.skip("W5A8 cubin is sm_120a", allow_module_level=True)
 
 from sglang.kernels.ops.moe.sm12x_w5a8_moe import (
+    _TILE_M,
     act_quant_scatter,
     is_sm12x_w5a8_available,
     silu_mul_quant,
@@ -32,13 +33,24 @@ if not is_sm12x_w5a8_available():
 from sglang.srt.layers.moe.moe_runner.base import MoeRunnerConfig
 from sglang.srt.layers.moe.moe_runner.sm12x_mxfp5 import (
     Sm12xW5A8MoeQuantInfo,
-    _quant_e4m3_rows,
     fused_experts_none_to_sm12x_w5a8,
 )
 from sglang.srt.layers.moe.token_dispatcher.standard import StandardDispatchOutput
 from sglang.srt.layers.moe.topk import StandardTopKOutput
 
 REL_L2_TOL = 2e-3
+
+
+def _quant_e4m3_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """e4m3 per-1x128 amax/448 quant -- the plain-torch oracle the Triton
+    activation kernels are held bit-exact against. The runner used to compute
+    activations with exactly this; only the kernels remain on the hot path."""
+    m, k = x.shape
+    g = x.view(m, k // 128, 128)
+    s = (g.abs().amax(-1, keepdim=True) / 448.0).clamp_(min=1e-12)
+    q = (g / s).to(torch.float8_e4m3fn)
+    return q.view(m, k).view(torch.uint8), s.squeeze(-1).float()
+
 
 # E2M2 magnitudes; code = sign(bit4) | exp(bits1-2)<<2 | mant(bits0-1).
 MAG = torch.tensor(
@@ -262,9 +274,11 @@ class TestActivationKernels:
 
     @staticmethod
     def _stress(rows, cols, seed, dtype=torch.bfloat16):
-        """Row amplitudes spread over 1e-9 .. 1e4, plus all-zero, saturating and
-        subnormal rows: the quantizer's amax/448 path is where a different
-        rounding would first show up."""
+        """Row amplitudes spread over 1e-9 .. 1e4, plus the three rows whose
+        group scale is decided by an edge of the quantizer: all-zero (hits the
+        1e-12 floor), 1e4 (saturates the code at 448) and 1e-11 (amax/448 =
+        2.2e-14, so the floor -- not the amax -- sets the scale; 1e-9 would not
+        reach it, 2.2e-12 > 1e-12)."""
         g = torch.Generator(device="cpu").manual_seed(seed)
         scale = torch.pow(10.0, torch.rand(rows, generator=g) * 13 - 9)[:, None]
         x = (torch.randn(rows, cols, generator=g, dtype=torch.float32) * scale).to(
@@ -273,7 +287,7 @@ class TestActivationKernels:
         if rows > 2:
             x[0] = 0.0
             x[1] = 1e4
-            x[2] = 1e-9
+            x[2] = 1e-11
         return x.cuda()
 
     def test_act_quant_scatter_matches_torch(self):
@@ -282,18 +296,22 @@ class TestActivationKernels:
         for seed, (tokens, topk, h, dt) in enumerate(
             [
                 (1, 1, 256, torch.bfloat16),
-                (1, 8, 256, torch.bfloat16),
+                (2, 8, 256, torch.bfloat16),
                 (4, 8, 256, torch.bfloat16),
                 (33, 4, 128, torch.bfloat16),
-                (2048, 8, 2048, torch.float32),
+                (64, 6, 640, torch.bfloat16),  # topk not a power of two
+                (64, 10, 640, torch.bfloat16),  # -> tok = slots // topk needs topk
+                (4096, 8, 2048, torch.float32),
             ]
         ):
             # The last case is big and full-mantissa on purpose: Triton's "/" on
             # two fp32 tensors is div.full (~1 ulp), and its error only crosses
             # an e4m3 boundary once every few million codes -- and never at all
             # on bf16-sourced activations, whose 8-bit mantissas quantize
-            # identically either way. Measured: 0 diffs over 4.7e7 bf16-derived
-            # codes, so only fp32 inputs of this size can see the difference.
+            # identically either way (0 diffs over 4.7e7 bf16-derived codes).
+            # Sized to 8.4e6 codes because at 4.2e6 a div_rn -> / swap on the
+            # *code* quotient produced only ~5 diffs and survived one battery
+            # run: the case has to be several times the defect's mean spacing.
             hidden = self._stress(tokens, h, seed + 100, dt)
             g = torch.Generator(device="cpu").manual_seed(seed + 200)
             ids = (
@@ -315,24 +333,188 @@ class TestActivationKernels:
             assert torch.equal(q, ref_q), f"codes differ at tokens={tokens}"
             assert torch.equal(s, ref_s), f"scales differ at tokens={tokens}"
 
+    def test_act_quant_scatter_with_underbounded_plan(self, monkeypatch):
+        """A tiles_cap below the batch's needs drops slots: the plan builder
+        leaves their slot_row pointing outside the buffer, so the quantizer must
+        skip them instead of storing there. The routing is fixed, not random --
+        expert 0 gets exactly four slots, so the plan's 16-row buffer always
+        keeps twelve rows nobody claimed and the "stayed zero" half of the check
+        cannot pass by covering an empty slice."""
+        tokens, topk, h = 64, 4, 256
+        ids = torch.full((tokens, topk), 1, dtype=torch.int32)
+        # Four slots for expert 0, the rest for expert 1 -- and deliberately NOT
+        # slots 0..3. A slot quantizes token `slot // topk`, so slots 0..3 are
+        # all token 0, which _stress zeroes; every content assertion below then
+        # holds against a q the kernel never wrote (measured: expert 0's rows
+        # were four copies of an all-zero quantization). Slots 12/16/20/24 are
+        # four DISTINCT ordinary tokens, so q[row] carries four different
+        # nonzero code rows and `torch.equal(q[row], codes[tok])` can fail.
+        ids.view(-1)[[12, 16, 20, 24]] = 0
+        weights = torch.full((tokens, topk), 0.5, dtype=torch.float32)
+        plan = w5a8_group_prep(
+            ids.cuda(), weights.cuda(), 16, tiles_cap=1, fused=True
+        )  # fused=True: only the fused builder tolerates an under-bounding cap
+        rows = plan.row_count
+        assert rows == _TILE_M  # tiles_cap=1 -> exactly one bucket
+        assert (plan.slot_row >= rows).any()  # the bound is actually exercised
+        hidden = self._stress(tokens, h, 11, torch.bfloat16)
+        q, s = act_quant_scatter(hidden, plan.slot_row, rows, topk)
+        codes, scales = _quant_e4m3_rows(hidden.float())
+        claimed = plan.slot_row < rows
+        row = plan.slot_row[claimed]
+        tok = (
+            torch.arange(tokens * topk, device="cuda", dtype=torch.int32)[claimed]
+            // topk
+        )
+        assert row.shape[0] == 4  # exactly expert 0's four slots landed
+        assert (q[row] != 0).any(), "expert 0's rows are all zero: no content test"
+        assert torch.equal(q[row], codes[tok])
+        assert torch.equal(s[row], scales[tok])
+        untouched = torch.ones(rows, dtype=torch.bool, device="cuda")
+        untouched[row] = False
+        assert untouched.any()  # a vacuous slice must not pass this test
+        assert (q[untouched] == 0).all() and (s[untouched] == 0).all()
+
+        # The bound is two-sided, so a negative row is skipped too. slot_row is a
+        # plain map, so a caller (or a future sentinel in the builder) can hold
+        # one; torch's a_buf[slot_row] would have read it as "from the end".
+        # Neither half of the bound is provable from here -- a write outside the
+        # allocation is not observable through q/s -- so the evidence is
+        #     PYTORCH_NO_CUDA_MEMORY_CACHING=1 compute-sanitizer --tool memcheck \
+        #         python <this geometry>
+        # which reports 0 errors as written, ~1986 invalid writes with the upper
+        # bound deleted and ~18 with only the lower one (counts scale with the
+        # number of dropped slots). The assertions below pin the semantics.
+        marked = plan.slot_row.clone()
+        dropped = int(row[0].item())
+        marked[marked == dropped] = -1
+        keep = row[1:]  # rank order is expert-local, so the rest are untouched
+
+        # Run the negative-row case with each output buffer sitting between two
+        # poisoned canaries. Both halves of the kernel's row bound are memory
+        # safety, which the returned tensors cannot show: a store outside the
+        # allocation is invisible through q and s, so without this the bound
+        # could be deleted and every test would stay green (measured). The
+        # sanitizer agrees -- 0 errors as committed, ~1986 invalid writes with
+        # the upper bound deleted, ~18 with the lower one at this geometry.
+        pads = []
+        real_zeros, real_empty = torch.zeros, torch.empty
+
+        def spy(*shape, **kw):
+            pad = 4
+            full = real_empty(shape[0] + 2 * pad, *shape[1:], **kw)
+            full.view(torch.uint8).fill_(0xAA)
+            inner = full[pad : pad + shape[0]]
+            inner.zero_()  # the wrapper asks for zeros, so inside must be zeros
+            pads.append((full, pad))
+            return inner
+
+        monkeypatch.setattr(torch, "zeros", spy)
+        try:
+            q2, s2 = act_quant_scatter(hidden, marked, rows, topk)
+        finally:
+            monkeypatch.setattr(torch, "zeros", real_zeros)
+        # The canary loop below inspects exactly what the spy intercepted, so an
+        # empty intercept set would silently disarm it -- e.g. if the wrapper
+        # allocated with torch.empty(...).zero_() instead. Measured: with that
+        # swap alone (and the lower row bound also deleted) the suite stayed
+        # 16/16 green.
+        assert len(pads) == 2, (
+            f"expected q and s from torch.zeros, intercepted {len(pads)} "
+            "allocation(s); the wrapper no longer allocates as this test assumes"
+        )
+        for full, pad in pads:
+            head, tail = full[:pad], full[pad + rows :]
+            assert (head.view(torch.uint8) == 0xAA).all(), "a store escaped below"
+            assert (tail.view(torch.uint8) == 0xAA).all(), "a store escaped above"
+        # Canaries first, semantic asserts after: with the upper bound deleted
+        # the writes that escape are rows 16..267, not the `dropped` row (which
+        # is one of expert 0's kept rows 0..3), so the assert below would fire
+        # only because a wandered write also touched `s` -- it would report "a
+        # row changed" instead of "a store went out of bounds".
+        assert torch.equal(q2[keep], q[keep]) and torch.equal(s2[keep], s[keep])
+        assert (q2[dropped] == 0).all() and (s2[dropped] == 0).all()
+
+    def test_activation_wrappers_reject_mismatched_shapes(self):
+        """Each kernel addresses its tensors flat, so every extent it assumes is
+        a contract; the plain-torch path it replaced raised on all of these, and
+        silu_mul_quant's outputs are torch.empty -- an unchecked i would hand
+        gemm2 uninitialized codes instead of an error."""
+        h = torch.zeros(2, 256, dtype=torch.bfloat16, device="cuda")
+        slot = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+        c1 = torch.zeros(2, 512, dtype=torch.bfloat16, device="cuda")
+        w = torch.ones(2, dtype=torch.float32, device="cuda")
+        with pytest.raises(ValueError, match="hidden size"):
+            act_quant_scatter(
+                torch.zeros(2, 250, dtype=torch.bfloat16, device="cuda"), slot, 2, 2
+            )
+        with pytest.raises(ValueError, match="slot_row"):
+            act_quant_scatter(
+                h, torch.tensor([0], dtype=torch.int32, device="cuda"), 2, 2
+            )
+        # A 2-D map with the RIGHT number of entries: only the ndim clause is
+        # breached, so this is the case that falsifies it. (match="1-D" is the
+        # ndim message alone; "slot_row" appears in both messages.)
+        with pytest.raises(ValueError, match="1-D"):
+            act_quant_scatter(
+                h,
+                torch.tensor([[0, 1], [0, 1]], dtype=torch.int32, device="cuda"),
+                2,
+                2,
+            )
+        # i % 128 and n13 != 2*i share one message, so a case that violates BOTH
+        # cannot falsify the first clause alone. Here n13 == 2*i exactly, so the
+        # only breach is i % 128 -- deleting that clause must turn this RED.
+        with pytest.raises(ValueError, match="128"):
+            silu_mul_quant(
+                torch.zeros(2, 254, dtype=torch.bfloat16, device="cuda"), w, 127
+            )
+        with pytest.raises(ValueError, match="2\\*"):
+            silu_mul_quant(c1, w, 127)
+        with pytest.raises(ValueError, match="2\\*"):
+            silu_mul_quant(
+                torch.zeros(2, 384, dtype=torch.bfloat16, device="cuda"), w, 128
+            )
+        with pytest.raises(ValueError, match="weights"):
+            silu_mul_quant(c1, torch.ones(1, dtype=torch.float32, device="cuda"), 256)
+        # ... and the over-long case, which is the silent one: a longer map still
+        # fills every row it addresses, it just labels them wrong.
+        with pytest.raises(ValueError, match="weights"):
+            silu_mul_quant(c1, torch.ones(4, dtype=torch.float32, device="cuda"), 256)
+        with pytest.raises(ValueError, match="weights"):
+            silu_mul_quant(
+                c1, torch.ones(2, 2, dtype=torch.float32, device="cuda"), 256
+            )
+
     def test_silu_mul_quant_matches_torch(self):
         """SwiGLU + e4m3 requant + router weight folded into the scale, against
-        silu, the fp32 multiply, _quant_e4m3_rows and the scale multiply. Zero
-        weights (padding rows) and a zero input row are part of the case: they
-        are where a clamp or a NaN could hide."""
+        silu, the fp32 multiply, _quant_e4m3_rows and the scale multiply.
+
+        Sized for the defect that matters here: ``y`` is full-mantissa fp32 even
+        when c1 is bf16, and a ~1-ulp division error flips an e4m3 code only a
+        few times per million codes, so the (8192, 640) case carries the check --
+        5.2e6 codes, where the 1.3e5 of the smaller cases cannot see it at all.
+        Zero weights (padding rows) and a zero input row are part of the case
+        too, but placed past the _stress specials: on a zero-weight row the
+        scale is exactly +0.0 on both sides, so those rows compare nothing.
+        """
         for seed, (rows, i) in enumerate(
-            [(16, 256), (528, 128), (33, 640), (1, 256), (257, 128)]
+            [(16, 256), (528, 128), (33, 640), (1, 256), (257, 128), (8192, 640)]
         ):
             c1 = self._stress(rows, 2 * i, seed + 300)
             g = torch.Generator(device="cpu").manual_seed(seed + 400)
             w = torch.rand(rows, generator=g).float().cuda()
-            w[: max(1, rows // 4)] = 0.0
+            zeroed = slice(max(3, rows // 2), None)  # clear of the _stress rows
+            w[zeroed] = 0.0
             inter = F.silu(c1[:, :i].float()) * c1[:, i:].float()
             ref_q, ref_s = _quant_e4m3_rows(inter)
             ref_s = ref_s * w.unsqueeze(-1)
             q, s = silu_mul_quant(c1, w, i)
             assert torch.equal(q, ref_q), f"codes differ at rows={rows}"
             assert torch.equal(s, ref_s), f"scales differ at rows={rows}"
+            if w[zeroed].numel():
+                assert (s[zeroed] == 0.0).all()
+                assert ref_q[zeroed].any()  # codes live: only the scale is zeroed
 
 
 class TestRunner:
