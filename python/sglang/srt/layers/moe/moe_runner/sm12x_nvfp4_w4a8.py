@@ -39,9 +39,8 @@ _WORKSPACE_CACHE: dict[tuple, dict] = {}
 
 # Opt-in pre-decoded FP8 weight cache (2x FP4 weight bytes, bit-identical
 # math; ~1.2-1.4x faster GEMMs because the FP4 decode leaves the k-loop).
-# Mode = SGLANG_SM12X_W4A8_FPCACHE_MODE ("both" default; "w13" caches
-# gate|up only; "off" keeps the in-loop decode) -- shared with the bf16
-# runner. run_moe_w4a8 additionally gates the cache by tokens-per-expert
+# Mode = SGLANG_SM12X_W4A8_FPCACHE_MODE ("off" default; "both" decodes
+# both stacks, "w13" gate|up only) -- shared with the bf16 runner. run_moe_w4a8 additionally gates the cache by tokens-per-expert
 # (kernel constant _FPCACHE_MIN_TPE=64), so small-batch calls stay on the
 # fused decode path; large-batch calls (T>=4096 at E=512/topk=10) measure
 # ~1.3-1.7x faster GEMMs.
