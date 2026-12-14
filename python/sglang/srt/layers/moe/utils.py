@@ -272,6 +272,9 @@ class _MoeRunnerBackendPredicates:
     def is_sm12x_nvfp4_bf16(self):
         return self.value == MoeRunnerBackend.SM12X_NVFP4_BF16.value
 
+    def is_sm12x_nvfp4_w4a8(self):
+        return self.value == MoeRunnerBackend.SM12X_NVFP4_W4A8.value
+
     def is_sm12x_mxfp4(self):
         return self.value == MoeRunnerBackend.SM12X_MXFP4.value
 
@@ -338,6 +341,7 @@ class MoeRunnerBackend(_MoeRunnerBackendPredicates, Enum):
     FLASHINFER_CUTEDSL = "flashinfer_cutedsl"
     FLASHINFER_BATCH_INVARIANT = "flashinfer_batch_invariant"
     SM12X_NVFP4_BF16 = "sm12x_nvfp4_bf16"
+    SM12X_NVFP4_W4A8 = "sm12x_nvfp4_w4a8"
     SM12X_MXFP4 = "sm12x_mxfp4"
     SM12X_MXFP5 = "sm12x_mxfp5"
     FLASHINFER_MEGAMOE = "flashinfer_megamoe"
