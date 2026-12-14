@@ -144,6 +144,29 @@ def _combine(
     tl.store(out_ptr + t * N + cols, acc.to(out_ptr.dtype.element_ty))
 
 
+_PRMT_TABLE_ASM = """mov.b32 ta1, 0x3C383000;
+mov.b32 ta2, 0x4C484440;
+mov.b32 tb1, 0x44403800;
+mov.b32 tb2, 0x4E4C4A48;
+"""
+
+# Nibble-index build for one 32-bit word (input in x): byte-per-lane PRMT
+# selector. Shared verbatim by both decode asm blocks so a table or mask
+# edit moves BOTH paths (the committed cross-path test catches any drift
+# that this sharing does not prevent).
+_PRMT_NIBBLE_ASM = """shr.b32 t1, x, 4;
+shr.b32 t2, x, 8;
+shr.b32 t3, x, 12;
+or.b32 sel, x, t1;
+or.b32 t2, t2, t3;
+and.b32 sel, sel, 0x00FF;
+and.b32 t2, t2, 0xFF00;
+or.b32 sel, sel, t2;
+prmt.b32 ma, ta1, ta2, sel;
+prmt.b32 mb, tb1, tb2, sel;
+lop3.b32 g, ma, mb, fm, 0xD8;
+"""
+
 # MixFP4 decode: per-16-block e2m1<->e0m3 choice selected by scale-byte bit 7
 # (flag=0 => plain NVFP4 e2m1, bit-identical to _e2m1). Magnitudes are PRMT.b32
 # register tables of e4m3 bytes:
@@ -152,46 +175,20 @@ def _combine(
 # One PRMT per 4 bytes; lop3 0xD8 picks the table per byte; sign via SHL/AND/OR.
 # PRMT nibble indices must stay <= 7 (mask 0x07070707): bit 3 triggers PRMT
 # sign-extension mode. Verified bit-exact vs the where-chain on sm_120.
-_PRMT_ASM = tl.constexpr("""
-{
-.reg .b32 ta1, ta2, tb1, tb2, x, t1, t2, t3, sel, fm, ma, mb, g;
-mov.b32 ta1, 0x3C383000;
-mov.b32 ta2, 0x4C484440;
-mov.b32 tb1, 0x44403800;
-mov.b32 tb2, 0x4E4C4A48;
-and.b32 fm, $3, 0x01010101;
-mul.lo.u32 fm, fm, 255;
-and.b32 x, $2, 0x07070707;
-shr.b32 t1, x, 4;
-shr.b32 t2, x, 8;
-shr.b32 t3, x, 12;
-or.b32 sel, x, t1;
-or.b32 t2, t2, t3;
-and.b32 sel, sel, 0x00FF;
-and.b32 t2, t2, 0xFF00;
-or.b32 sel, sel, t2;
-prmt.b32 ma, ta1, ta2, sel;
-prmt.b32 mb, tb1, tb2, sel;
-lop3.b32 g, ma, mb, fm, 0xD8;
-shl.b32 t1, $2, 4;
-and.b32 t1, t1, 0x80808080;
-or.b32 $0, g, t1;
-shr.b32 x, $2, 4;
-and.b32 x, x, 0x07070707;
-shr.b32 t1, x, 4;
-shr.b32 t2, x, 8;
-shr.b32 t3, x, 12;
-or.b32 sel, x, t1;
-or.b32 t2, t2, t3;
-and.b32 sel, sel, 0x00FF;
-and.b32 t2, t2, 0xFF00;
-or.b32 sel, sel, t2;
-prmt.b32 ma, ta1, ta2, sel;
-prmt.b32 mb, tb1, tb2, sel;
-lop3.b32 g, ma, mb, fm, 0xD8;
-and.b32 t1, $2, 0x80808080;
-or.b32 $1, g, t1;
-}""")
+_PRMT_ASM = tl.constexpr(
+    "\n{\n"
+    ".reg .b32 ta1, ta2, tb1, tb2, x, t1, t2, t3, sel, fm, ma, mb, g;\n"
+    + _PRMT_TABLE_ASM
+    + "and.b32 fm, $3, 0x01010101;\n"
+    "mul.lo.u32 fm, fm, 255;\n"
+    "and.b32 x, $2, 0x07070707;\n" + _PRMT_NIBBLE_ASM + "shl.b32 t1, $2, 4;\n"
+    "and.b32 t1, t1, 0x80808080;\n"
+    "or.b32 $0, g, t1;\n"
+    "shr.b32 x, $2, 4;\n"
+    "and.b32 x, x, 0x07070707;\n" + _PRMT_NIBBLE_ASM + "and.b32 t1, $2, 0x80808080;\n"
+    "or.b32 $1, g, t1;\n"
+    "}"
+)
 
 
 @triton.jit
@@ -217,68 +214,43 @@ def _decode_prmt(packed, flag):
 # wide f32 register tensors (the decode tax ncu profiles as the ALU-bound
 # majority of the uncached kernels). sfbyte carries the raw scale byte:
 # bit 7 selects the e0m3 table (mixfp4), bits 6:0 are the e4m3 scale.
-_PRMT_ASM_H2 = tl.constexpr("""
-{
-.reg .b32 ta1, ta2, tb1, tb2, x, t1, t2, t3, sel, fm, ma, mb, g, mlo0, mlo1, mhi0, mhi1, sv0, sv1, h0, h1, h2, h3;
-.reg .b16 e0, e1, sf0, sf1, p0, p1, p2, p3;
-mov.b32 ta1, 0x3C383000;
-mov.b32 ta2, 0x4C484440;
-mov.b32 tb1, 0x44403800;
-mov.b32 tb2, 0x4E4C4A48;
-and.b32 fm, $3, 0x80808080;
-shr.b32 fm, fm, 7;
-mul.lo.u32 fm, fm, 255;
-and.b32 x, $2, 0x07070707;
-shr.b32 t1, x, 4;
-shr.b32 t2, x, 8;
-shr.b32 t3, x, 12;
-or.b32 sel, x, t1;
-or.b32 t2, t2, t3;
-and.b32 sel, sel, 0x00FF;
-and.b32 t2, t2, 0xFF00;
-or.b32 sel, sel, t2;
-prmt.b32 ma, ta1, ta2, sel;
-prmt.b32 mb, tb1, tb2, sel;
-lop3.b32 g, ma, mb, fm, 0xD8;
-shl.b32 t1, $2, 4;
-and.b32 t1, t1, 0x80808080;
-or.b32 g, g, t1;
-mov.b32 {e0, e1}, g;
-cvt.rn.f16x2.e4m3x2 mlo0, e0;
-cvt.rn.f16x2.e4m3x2 mlo1, e1;
-shr.b32 x, $2, 4;
-and.b32 x, x, 0x07070707;
-shr.b32 t1, x, 4;
-shr.b32 t2, x, 8;
-shr.b32 t3, x, 12;
-or.b32 sel, x, t1;
-or.b32 t2, t2, t3;
-and.b32 sel, sel, 0x00FF;
-and.b32 t2, t2, 0xFF00;
-or.b32 sel, sel, t2;
-prmt.b32 ma, ta1, ta2, sel;
-prmt.b32 mb, tb1, tb2, sel;
-lop3.b32 g, ma, mb, fm, 0xD8;
-and.b32 t1, $2, 0x80808080;
-or.b32 g, g, t1;
-mov.b32 {e0, e1}, g;
-cvt.rn.f16x2.e4m3x2 mhi0, e0;
-cvt.rn.f16x2.e4m3x2 mhi1, e1;
-and.b32 x, $3, 0x7F7F7F7F;
-mov.b32 {sf0, sf1}, x;
-cvt.rn.f16x2.e4m3x2 sv0, sf0;
-cvt.rn.f16x2.e4m3x2 sv1, sf1;
-mul.rn.f16x2 h0, mlo0, sv0;
-mul.rn.f16x2 h1, mlo1, sv1;
-cvt.rn.satfinite.e4m3x2.f16x2 p0, h0;
-cvt.rn.satfinite.e4m3x2.f16x2 p1, h1;
-mov.b32 $0, {p0, p1};
-mul.rn.f16x2 h2, mhi0, sv0;
-mul.rn.f16x2 h3, mhi1, sv1;
-cvt.rn.satfinite.e4m3x2.f16x2 p2, h2;
-cvt.rn.satfinite.e4m3x2.f16x2 p3, h3;
-mov.b32 $1, {p2, p3};
-}""")
+_PRMT_ASM_H2 = tl.constexpr(
+    "\n{\n"
+    ".reg .b32 ta1, ta2, tb1, tb2, x, t1, t2, t3, sel, fm, ma, mb, g;\n"
+    ".reg .b32 mlo0, mlo1, mhi0, mhi1, sv0, sv1, h0, h1, h2, h3;\n"
+    ".reg .b16 e0, e1, sf0, sf1, p0, p1, p2, p3;\n"
+    + _PRMT_TABLE_ASM
+    + "and.b32 fm, $3, 0x80808080;\n"
+    "shr.b32 fm, fm, 7;\n"
+    "mul.lo.u32 fm, fm, 255;\n"
+    "and.b32 x, $2, 0x07070707;\n" + _PRMT_NIBBLE_ASM + "shl.b32 t1, $2, 4;\n"
+    "and.b32 t1, t1, 0x80808080;\n"
+    "or.b32 g, g, t1;\n"
+    "mov.b32 {e0, e1}, g;\n"
+    "cvt.rn.f16x2.e4m3x2 mlo0, e0;\n"
+    "cvt.rn.f16x2.e4m3x2 mlo1, e1;\n"
+    "shr.b32 x, $2, 4;\n"
+    "and.b32 x, x, 0x07070707;\n" + _PRMT_NIBBLE_ASM + "and.b32 t1, $2, 0x80808080;\n"
+    "or.b32 g, g, t1;\n"
+    "mov.b32 {e0, e1}, g;\n"
+    "cvt.rn.f16x2.e4m3x2 mhi0, e0;\n"
+    "cvt.rn.f16x2.e4m3x2 mhi1, e1;\n"
+    "and.b32 x, $3, 0x7F7F7F7F;\n"
+    "mov.b32 {sf0, sf1}, x;\n"
+    "cvt.rn.f16x2.e4m3x2 sv0, sf0;\n"
+    "cvt.rn.f16x2.e4m3x2 sv1, sf1;\n"
+    "mul.rn.f16x2 h0, mlo0, sv0;\n"
+    "mul.rn.f16x2 h1, mlo1, sv1;\n"
+    "cvt.rn.satfinite.e4m3x2.f16x2 p0, h0;\n"
+    "cvt.rn.satfinite.e4m3x2.f16x2 p1, h1;\n"
+    "mov.b32 $0, {p0, p1};\n"
+    "mul.rn.f16x2 h2, mhi0, sv0;\n"
+    "mul.rn.f16x2 h3, mhi1, sv1;\n"
+    "cvt.rn.satfinite.e4m3x2.f16x2 p2, h2;\n"
+    "cvt.rn.satfinite.e4m3x2.f16x2 p3, h3;\n"
+    "mov.b32 $1, {p2, p3};\n"
+    "}"
+)
 
 
 @triton.jit
@@ -573,10 +545,10 @@ def _gemm1_fused(
                 b8u = tl.reshape(
                     tl.broadcast_to(su[:, :, None], (BN, BK // 16, 8)), (BN, BK // 2)
                 ).to(tl.uint8)
-                l1, h1 = _decode_prmt_h2(pg, b8g)
-                l2, h2_ = _decode_prmt_h2(pu, b8u)
-                wg = tl.interleave(l1, h1)
-                wu = tl.interleave(l2, h2_)
+                lg, hg = _decode_prmt_h2(pg, b8g)
+                lu, hu = _decode_prmt_h2(pu, b8u)
+                wg = tl.interleave(lg, hg)
+                wu = tl.interleave(lu, hu)
             else:
                 fg = ((sg.to(tl.int32) >> 7) & 1).to(tl.uint8)
                 fu = ((su.to(tl.int32) >> 7) & 1).to(tl.uint8)
