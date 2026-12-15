@@ -3477,32 +3477,55 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return source.matrix(expert, name, rows, cols).to(torch.float32)
 
         def _quant(names: Tuple[str, ...], rows: int, cols: int):
-            """MXFP6 planes + scales for one projection, quantized per expert. A
-            per-expert w13 arrives as two halves; its scale blocks are 1x32, so no
-            block straddles the gate/up boundary and stacking the halves' rows
-            matches quantizing the concatenated matrix."""
-            planes: list[list[torch.Tensor]] = []
-            scales: list[torch.Tensor] = []
+            """MXFP6 planes + scales for one projection, quantized per expert into
+            the row range each expert owns. A per-expert w13 arrives as two halves;
+            its scale blocks are 1x32, so no block straddles the gate/up boundary
+            and stacking the halves' rows matches quantizing the concatenated
+            matrix.
+
+            The output is preallocated rather than collected and concatenated: a
+            512-expert layer's packed payload is ~1.8 GiB, and holding every
+            per-expert tensor alongside the ``cat`` copy peaked at twice that on a
+            layer that is only being loaded. Expert-major, name-minor row order is
+            what the concatenation used to produce. The buffer geometry comes from
+            the first payload rather than from the packed-shape witness, so the
+            preallocation cannot invent a stride the quantizer did not write.
+            """
+            planes: list[torch.Tensor] | None = None
+            scales: torch.Tensor | None = None
+            expert_rows = rows
             for e in range(num_experts):
-                parts = [
-                    quantize_mxfp6(_expert_matrix(e, name, rows, cols))
-                    for name in names
-                ]
-                if len(parts) == 1:
-                    planes.append(parts[0][0])
-                    scales.append(parts[0][1])
-                else:
-                    planes.append(
-                        [
-                            torch.cat([part[0][i] for part in parts], 0)
-                            for i in range(len(parts[0][0]))
-                        ]
+                for i, name in enumerate(names):
+                    expert_planes, expert_scales = quantize_mxfp6(
+                        _expert_matrix(e, name, rows, cols)
                     )
-                    scales.append(torch.cat([part[1] for part in parts], 0))
-            return (
-                [torch.cat(p, 0) for p in zip(*planes)],
-                torch.cat(scales, 0),
-            )
+                    if planes is None:
+                        expert_rows = expert_scales.shape[0]
+                        total = num_experts * len(names) * expert_rows
+                        # Shape and dtype come from the payload itself: the kernel
+                        # takes uint8, but a test stand-in for the quantizer may
+                        # return the rows in another dtype to read them back.
+                        planes = [
+                            torch.empty(
+                                (total, *plane.shape[1:]),
+                                dtype=plane.dtype,
+                                device=plane.device,
+                            )
+                            for plane in expert_planes
+                        ]
+                        scales = torch.empty(
+                            (total, *expert_scales.shape[1:]),
+                            dtype=expert_scales.dtype,
+                            device=expert_scales.device,
+                        )
+                    at = slice(
+                        (e * len(names) + i) * expert_rows,
+                        (e * len(names) + i + 1) * expert_rows,
+                    )
+                    for buf, plane in zip(planes, expert_planes):
+                        buf[at] = plane
+                    scales[at] = expert_scales
+            return planes, scales
 
         try:
             layer.mxfp6_w13 = _quant(
