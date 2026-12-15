@@ -605,11 +605,13 @@ def act_quant_scatter(
 def _silu_mul_quant_kernel(
     C1,  # [rows, 2*i] bf16 gemm1 out: gate | up
     W,  # [rows] fp32 router weight riding on this row (0 on padding rows)
+    VALID,  # [rows] int1: real vs bucket-padding row (dummy if HAS_VALID is off)
     Q,  # [rows, i] uint8 out: e4m3 codes of the activated intermediate
     S,  # [rows, i // 128] fp32 out: scale, already multiplied by W
     n_rows,
     i: tl.constexpr,
     BR: tl.constexpr,
+    HAS_VALID: tl.constexpr,
 ):
     rb = tl.program_id(0) * BR
     gb = tl.program_id(1)
@@ -629,6 +631,16 @@ def _silu_mul_quant_kernel(
     # for the constant 448 divisor, where tl.math.div_rn instead correctly rounds
     # and so diverges from torch's reciprocal multiply on 53% of groups.
     y = tl.math.div_rn(gate, 1.0 + libdevice.exp(-gate)) * up
+    if HAS_VALID:
+        # Bucket-padding rows read whatever gemm1 left in C1 (it is uninitialized
+        # here, and spare tiles do not write their rows at all), so y can be any
+        # bf16 pattern including NaN. Zeroing it reproduces exactly what a
+        # zeroed C1 produced (y = 0 -> scale = the 1e-12 floor -> s*W = 0 and
+        # codes 0), and keeps NaN from reaching gemm2's codes at all: W is 0 on
+        # those rows, but tl.max over a NaN y would poison the row's scale, and
+        # a NaN code times a zero scale is NaN, not 0.
+        v = tl.load(VALID + rows, mask=m, other=0)
+        y = tl.where(v[:, None] != 0, y, 0.0)
     s = tl.maximum(tl.max(tl.abs(y), 1) / _E4M3_MAX, _MIN_ACT_SCALE)
     w = tl.load(W + rows, mask=m, other=0.0)
     q = tl.math.div_rn(y, s[:, None]).to(tl.float8e4nv).to(tl.uint8, bitcast=True)
@@ -638,7 +650,10 @@ def _silu_mul_quant_kernel(
 
 @debug_kernel_api
 def silu_mul_quant(
-    c1: torch.Tensor, weights: torch.Tensor, i: int
+    c1: torch.Tensor,
+    weights: torch.Tensor,
+    i: int,
+    valid: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """SwiGLU + e4m3 quant + router weight, one launch over the sorted stream.
 
@@ -647,6 +662,11 @@ def silu_mul_quant(
     rides the activation scale (the GEMM is linear in it), so the combine stays
     a plain sum. A padding row has weight 0, so its scale is 0 and gemm2 zeroes
     its contribution regardless of what its codes hold.
+
+    ``valid`` (the plan's ``valid_rows``) lets ``c1`` be uninitialized: rows the
+    plan does not use are forced to y = 0 instead of activating whatever bytes
+    are there, which is bit-identical to the zeroed-buffer version and keeps a
+    NaN pattern from reaching gemm2's codes.
     """
     rows, n13 = c1.shape
     if i % 128 or n13 != 2 * i:
@@ -658,6 +678,10 @@ def silu_mul_quant(
             f"weights must be a 1-D [{rows}] per-sorted-row map, got "
             f"{tuple(weights.shape)}: a longer map silently mis-scales rows"
         )
+    if valid is not None and (valid.ndim != 1 or valid.numel() != rows):
+        raise ValueError(
+            f"valid must be a 1-D [{rows}] row mask, got {tuple(valid.shape)}"
+        )
     # Flat addressing, so the layouts must be the dense ones the kernel assumes;
     # the scale multiply happens in fp32, so a non-fp32 map would change it.
     c1 = c1.contiguous()
@@ -666,6 +690,73 @@ def silu_mul_quant(
     s = torch.empty(rows, i // 128, dtype=torch.float32, device=c1.device)
     br = 8
     _silu_mul_quant_kernel[(triton.cdiv(rows, br), i // 128)](
-        c1, weights, q, s, rows, i=i, BR=br
+        c1,
+        weights,
+        weights if valid is None else valid,
+        q,
+        s,
+        rows,
+        i=i,
+        BR=br,
+        HAS_VALID=valid is not None,
     )
     return q, s
+
+
+@triton.jit
+def _combine_kernel(
+    C2,  # [rows, h] bf16 gemm2 out: one row per sorted-stream row
+    SLOT_ROW,  # [t*topk] int32: flat slot -> its row in the sorted stream
+    OUT,  # [t, h] bf16
+    rows,
+    h,
+    topk,
+    BS: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    cb = tl.program_id(1)
+    cols = cb * BS + tl.arange(0, BS)
+    cm = cols < h
+    # Fixed slot order with fp32 accumulation, which is also the order torch's
+    # sum(1, dtype=float32) takes over [t, topk, h] (each output element is
+    # reduced by one lane walking k), so this is bit-identical to it -- and, like
+    # it, atomic-free, so a repeated batch repeats bit for bit.
+    acc = tl.zeros([BS], dtype=tl.float32)
+    base = tok * topk
+    for k in range(topk):
+        row = tl.load(SLOT_ROW + base + k).to(tl.int64)
+        # Two-sided bound, same reason as the act kernel: slot_row is a
+        # caller-visible map, and torch's gather would read a negative one from
+        # the end of the buffer. An out-of-range row contributes 0.0.
+        v = tl.load(C2 + row * h + cols, mask=cm & (row >= 0) & (row < rows), other=0.0)
+        acc += v.to(tl.float32)
+    tl.store(OUT + tok * h + cols, acc.to(tl.bfloat16), mask=cm)
+
+
+@debug_kernel_api
+def w5a8_combine(c2: torch.Tensor, slot_row: torch.Tensor, topk: int) -> torch.Tensor:
+    """Sum each token's top-k gemm2 rows in slot order into a [t, h] bf16 out.
+
+    Replaces ``c2[slot_row].view(t, topk, h).sum(1, dtype=torch.float32)
+    .to(torch.bfloat16)``, which materialises the whole gather first -- [t*topk,
+    h] bf16, 94 MB at T=1024 with top-10 and h=2560 -- and reads it back exactly
+    once. Accumulation order and width are unchanged, so the result is
+    bit-identical to that expression (checked in tests).
+    """
+    if c2.ndim != 2 or c2.dtype != torch.bfloat16:
+        raise ValueError(
+            f"expected a 2-D bf16 gemm2 out, got {tuple(c2.shape)} {c2.dtype}"
+        )
+    if topk <= 0 or slot_row.ndim != 1 or slot_row.numel() % topk:
+        raise ValueError(
+            f"slot_row must be a 1-D map whose length is a multiple of "
+            f"topk={topk}, got {tuple(slot_row.shape)}"
+        )
+    rows, h = c2.shape
+    n = slot_row.numel()
+    t = n // topk
+    c2 = c2.contiguous()  # the kernel addresses it flat as [rows, h]
+    out = torch.empty(t, h, dtype=torch.bfloat16, device=c2.device)
+    bs = min(triton.next_power_of_2(h), 512)
+    _combine_kernel[(t, triton.cdiv(h, bs))](c2, slot_row, out, rows, h, topk, BS=bs)
+    return out

@@ -22,6 +22,7 @@ from sglang.kernels.ops.moe.sm12x_w5a8_moe import (
     act_quant_scatter,
     is_sm12x_w5a8_available,
     silu_mul_quant,
+    w5a8_combine,
     w5a8_gemm,
     w5a8_group_prep,
     w5a8_moe_grouped,
@@ -515,6 +516,213 @@ class TestActivationKernels:
             if w[zeroed].numel():
                 assert (s[zeroed] == 0.0).all()
                 assert ref_q[zeroed].any()  # codes live: only the scale is zeroed
+
+
+class TestCombine:
+    """The top-k combine: gather each slot's gemm2 row and sum in fixed slot
+    order. It replaces ``c2[slot_row].view(t, topk, h).sum(1, dtype=float32)``,
+    which materialises a [t*topk, h] bf16 gather (94 MB at T=1024 with top-10
+    and h=2560) and reads it back once."""
+
+    @staticmethod
+    def _operands(t, topk, h, seed, pad_rows=16, spread=False):
+        """c2 plus a slot -> row map. Deliberately NOT a plan: a plan claims
+        every row, and the unclaimed tail is what test_read_set covers.
+
+        ``spread`` multiplies each row by 10**-3..10**3. gemm2's real output rows
+        all share a scale, so the default is what the layer sees; the spread
+        version exists to force catastrophic cancellation inside a top-k sum,
+        which is where two fp32 accumulation orders can disagree."""
+        g = torch.Generator(device="cpu").manual_seed(seed)
+        n = t * topk
+        rows = n + pad_rows
+        c2 = torch.randn(rows, h, generator=g)
+        if spread:
+            c2 = c2 * torch.pow(
+                10.0, torch.randint(-3, 3, (rows, 1), generator=g).double()
+            )
+        c2 = c2.to(torch.bfloat16).cuda()
+        slot_row = torch.randint(0, rows, (n,), generator=g, dtype=torch.int32).cuda()
+        return c2, slot_row
+
+    def test_combine_matches_torch_gather_sum(self):
+        """Bit-identical to the expression it replaces at decode sizes. The
+        crossover is measured, not derived: torch's own fp32 accumulation order
+        over the reduced axis is a ReduceOp internal that depends on the shape
+        (it is not sequential, not pairwise, not a warp tree -- all three were
+        checked against it), and it is NOT monotone in the size: at the real
+        top-10 / h=2560 geometry T=64 agreed while T=32 differed on 3 elements.
+        So equality is asserted on operands with the magnitudes gemm2 actually
+        produces, over the shapes and seeds below (all bit-identical out to
+        T=1024, 2.6M outputs). test_combine_error_is_order_only covers the
+        cancellation regime, where no reimplementation of torch's order is safe.
+        """
+        for seed, (t, topk, h) in enumerate(
+            [
+                (1, 10, 2560),
+                (8, 10, 2560),
+                (16, 10, 2560),
+                (64, 10, 2560),
+                (256, 10, 2560),
+                (1, 1, 128),
+                (3, 10, 640),
+                (37, 6, 384),
+                (16, 8, 256),
+            ]
+        ):
+            for rep in range(2):
+                c2, slot_row = self._operands(t, topk, h, 1000 * rep + seed)
+                ref = (
+                    c2[slot_row.to(torch.int64)]
+                    .view(t, topk, h)
+                    .sum(1, dtype=torch.float32)
+                    .to(torch.bfloat16)
+                )
+                got = w5a8_combine(c2, slot_row, topk)
+                assert torch.equal(got.view(torch.uint8), ref.view(torch.uint8)), (
+                    t,
+                    topk,
+                    h,
+                    rep,
+                )
+
+    def test_combine_error_is_order_only(self):
+        """Where the two disagree (measured: T >= 32 at h=2560), the fused kernel
+        must be no further from the exact fp64 sum than torch is -- i.e. the
+        difference is accumulation ORDER, not accuracy -- and the disagreement
+        must stay at the last-ulp level in element count."""
+        for seed, (t, topk, h) in enumerate(
+            [(32, 10, 2560), (256, 10, 2560), (1024, 10, 2560)]
+        ):
+            c2, slot_row = self._operands(t, topk, h, seed + 60, spread=True)
+            exact = (
+                c2[slot_row.to(torch.int64)]
+                .double()
+                .view(t, topk, h)
+                .sum(1)
+                .to(torch.bfloat16)
+                .float()
+            )
+            ref = (
+                c2[slot_row.to(torch.int64)]
+                .view(t, topk, h)
+                .sum(1, dtype=torch.float32)
+                .to(torch.bfloat16)
+                .float()
+            )
+            got = w5a8_combine(c2, slot_row, topk).float()
+            scale = exact.abs().clamp_min(1e-6)
+            err_got = ((got - exact).abs() / scale).mean().item()
+            err_ref = ((ref - exact).abs() / scale).mean().item()
+            assert err_got <= 1.5 * err_ref + 1e-9, (err_got, err_ref)
+            diff = got.to(torch.bfloat16) != ref.to(torch.bfloat16)
+            frac = diff.float().mean().item()
+            assert frac < 1e-4, frac
+            # Every differing element must be a rounding step apart at ITS OWN
+            # magnitude; a cancellation element (|sum| far below the terms) can
+            # be more, so exclude those by the term-magnitude floor.
+            terms = c2[slot_row.to(torch.int64)].float().view(t, topk, h).abs().amax(1)
+            solid = ref.abs() > 1e-3 * terms
+            step = torch.ldexp(
+                torch.ones_like(ref), ref.abs().clamp_min(1e-30).log2().floor() - 8
+            )
+            worst = (
+                ((got - ref).abs() / step)[diff & solid].max()
+                if (diff & solid).any()
+                else 0.0
+            )
+            assert float(worst) <= 2.0, float(worst)
+
+    def test_combine_read_set_is_exactly_the_claimed_rows(self):
+        """Unclaimed rows may hold anything, including a previous CUDA-graph
+        replay's data or NaN: gemm2 never writes spare-tile rows, and c2 is
+        torch.empty now. Poison them and the output must not move."""
+        t, topk, h = 64, 8, 512
+        c2, slot_row = self._operands(t, topk, h, 77)
+        base = w5a8_combine(c2, slot_row, topk)
+        poisoned = c2.clone()
+        claimed = torch.zeros(c2.shape[0], dtype=torch.bool, device="cuda")
+        claimed[slot_row.to(torch.int64)] = True
+        assert not claimed.all(), "the fixture must leave rows nobody claims"
+        poisoned[~claimed] = float("nan")
+        assert torch.equal(
+            w5a8_combine(poisoned, slot_row, topk).view(torch.uint8),
+            base.view(torch.uint8),
+        )
+
+    def test_combine_skips_out_of_range_rows(self):
+        """slot_row is a caller-visible map, so a row outside the buffer is
+        possible; torch's gather would read a negative index from the END of the
+        buffer, silently mixing in another token's row. Contributing 0.0 is the
+        safe failure, and it is what the two-sided bound in the kernel gives."""
+        t, topk, h = 4, 2, 128
+        c2 = torch.ones(2 * topk, h, dtype=torch.bfloat16, device="cuda")
+        slot_row = torch.tensor(
+            [0, 1, 2, 3, 4, 5, 0, 1], dtype=torch.int32, device="cuda"
+        )
+        got = w5a8_combine(c2, slot_row, topk).float()
+        # rows 4 and 5 are past the 4-row buffer, so token 2 sums nothing; a
+        # torch gather would have read rows -2 and -1, i.e. rows 2 and 3.
+        assert torch.equal(
+            got,
+            torch.tensor([[2.0], [2.0], [0.0], [2.0]], device="cuda")
+            .expand(t, h)
+            .contiguous(),
+        )
+
+    def test_combine_rejects_bad_arguments(self):
+        c2 = torch.zeros(8, 128, dtype=torch.bfloat16, device="cuda")
+        ok = torch.arange(8, dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match="bf16"):
+            w5a8_combine(c2.float(), ok, 2)
+        with pytest.raises(ValueError, match="bf16"):
+            w5a8_combine(c2[0], ok, 2)
+        with pytest.raises(ValueError, match="topk"):
+            w5a8_combine(c2, ok[:3], 2)  # length not a multiple of topk
+        with pytest.raises(ValueError, match="topk"):
+            w5a8_combine(c2, ok, 0)
+        with pytest.raises(ValueError, match="1-D"):
+            w5a8_combine(c2, ok.view(2, 4), 2)
+
+    def test_combine_is_bitwise_repeatable(self):
+        """Fixed order and no atomics: this is what makes a repeated batch
+        repeat bit for bit (the index_add_ combine it replaced did not)."""
+        c2, slot_row = self._operands(64, 10, 2560, 5)
+        base = w5a8_combine(c2, slot_row, 10).view(torch.uint8).clone()
+        for _ in range(10):
+            assert torch.equal(w5a8_combine(c2, slot_row, 10).view(torch.uint8), base)
+
+
+class TestUninitializedGemmOutputs:
+    """Both GEMM outputs are torch.empty: gemm1 leaves its padding rows and
+    spare tiles unwritten, and a CUDA graph replays over pool memory that holds
+    the previous batch. Nothing may read those bytes -- silu_mul_quant masks by
+    plan.valid_rows and the combine reads only claimed rows."""
+
+    def test_silu_ignores_garbage_on_invalid_rows(self):
+        rows, i = 32, 256
+        g = torch.Generator(device="cpu").manual_seed(8)
+        good = torch.randn(rows, 2 * i, generator=g).to(torch.bfloat16).cuda()
+        valid = torch.zeros(rows, dtype=torch.bool, device="cuda")
+        valid[:8] = True
+        weights = torch.zeros(rows, dtype=torch.float32, device="cuda")
+        weights[:8] = 0.5
+        for fill in (float("nan"), float("inf"), -float("nan")):
+            c1 = good.clone()
+            c1[~valid] = fill
+            q, s = silu_mul_quant(c1, weights, i, valid=valid)
+            q0, s0 = silu_mul_quant(
+                torch.where(valid[:, None], good, torch.zeros_like(good)), weights, i
+            )
+            assert torch.equal(q, q0) and torch.equal(s, s0), f"fill={fill}"
+        # Rows the mask keeps must be untouched by the mask path.
+        q_plain, s_plain = silu_mul_quant(good, weights, i)
+        q_masked, s_masked = silu_mul_quant(good, weights, i, valid=valid)
+        assert torch.equal(q_plain[:8], q_masked[:8]) and torch.equal(
+            s_plain[:8], s_masked[:8]
+        )
+        # An all-invalid row is exactly inert: zero codes and a zero scale.
+        assert (q_masked[8:] == 0).all() and (s_masked[8:] == 0).all()
 
 
 class TestRunner:

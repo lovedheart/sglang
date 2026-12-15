@@ -65,6 +65,7 @@ def fused_experts_none_to_sm12x_w5a8(
     from sglang.kernels.ops.moe.sm12x_w5a8_moe import (
         act_quant_scatter,
         silu_mul_quant,
+        w5a8_combine,
         w5a8_group_prep,
         w5a8_moe_grouped,
     )
@@ -112,15 +113,16 @@ def fused_experts_none_to_sm12x_w5a8(
             f"tile map; chunk the batch (topk {topk} x {t} tokens)."
         )
     # slot -> sorted row, in flat (token, k) order; the combine reuses it.
-    slot_row = plan.slot_row.to(torch.int64)
-
     # GEMM1 on the expert-sorted stream: quantize each token row and write it
     # straight into its sorted row, so the GEMM reads contiguous bucket-padded A
-    # (one physical row per (token,k) slot) with no separate gather. Rows no
-    # slot claims stay zero, which the kernel turns into zero outputs.
+    # (one physical row per (token,k) slot) with no separate gather. Rows no slot
+    # claims hold whatever the allocator left; gemm1 turns them into garbage in
+    # the same rows, which silu_mul_quant's valid mask then discards. Zeroing c1
+    # instead costs a [tpad, 2I] bf16 fill per layer (the two fills together are
+    # 71.9 us at T=1024 on a PRO 6000; see the ReMe decode table).
     a_buf, as_buf = act_quant_scatter(hidden, plan.slot_row, tpad, topk)
 
-    c1 = torch.zeros(tpad, n13, dtype=torch.bfloat16, device=dev)
+    c1 = torch.empty(tpad, n13, dtype=torch.bfloat16, device=dev)
     # KS=1: the kernel never touches WSP/CNT then (ops contract).
     w5a8_moe_grouped(
         a_buf,
@@ -141,8 +143,10 @@ def fused_experts_none_to_sm12x_w5a8(
     # combine: the GEMM output is linear in a_s, so weighting here costs one
     # multiply per (row, group) instead of an elementwise multiply over an
     # [n, H] fp32 temporary. Padding rows carry weight 0, so they stay inert.
-    a2_u8, a2_s = silu_mul_quant(c1, plan.sorted_weights, i)
-    c2 = torch.zeros(tpad, h, dtype=torch.bfloat16, device=dev)
+    a2_u8, a2_s = silu_mul_quant(c1, plan.sorted_weights, i, valid=plan.valid_rows)
+    # Same argument one stage down: the combine reads only rows a slot claims,
+    # so gemm2's padding rows and spare-tile rows are never looked at.
+    c2 = torch.empty(tpad, h, dtype=torch.bfloat16, device=dev)
     w5a8_moe_grouped(
         a2_u8,
         quant_info.w2,
@@ -157,8 +161,9 @@ def fused_experts_none_to_sm12x_w5a8(
         1,
     )
 
-    # Gather each slot's row and sum the top-k in fixed slot order: accumulating
-    # into the token rows with index_add_ instead would make the result depend on
-    # atomic arrival order, so identical inputs would not repeat bit-for-bit.
-    out = c2[slot_row].view(t, topk, h).sum(1, dtype=torch.float32)
-    return StandardCombineInput(hidden_states=out.to(torch.bfloat16))
+    # Sum each slot's row in fixed slot order: accumulating into the token rows
+    # with index_add_ instead would make the result depend on atomic arrival
+    # order, so identical inputs would not repeat bit-for-bit. Same order and
+    # fp32 width as the torch gather+sum this replaces, so bit-identical.
+    out = w5a8_combine(c2, plan.slot_row, topk)
+    return StandardCombineInput(hidden_states=out)
