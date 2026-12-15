@@ -486,6 +486,18 @@ class TestActivationKernels:
             silu_mul_quant(
                 c1, torch.ones(2, 2, dtype=torch.float32, device="cuda"), 256
             )
+        # The valid map is indexed per row, so a wrong length or a 2-D shape
+        # silently masks the wrong rows -- and no other test passes one at all.
+        # The two clauses get one case each: (3,) breaches only the length, and
+        # (1, 2) has numel == rows so it breaches only ndim.
+        with pytest.raises(ValueError, match="valid"):
+            silu_mul_quant(
+                c1, w, 256, valid=torch.ones(3, dtype=torch.bool, device="cuda")
+            )
+        with pytest.raises(ValueError, match="valid"):
+            silu_mul_quant(
+                c1, w, 256, valid=torch.ones(1, 2, dtype=torch.bool, device="cuda")
+            )
 
     def test_silu_mul_quant_matches_torch(self):
         """SwiGLU + e4m3 requant + router weight folded into the scale, against
@@ -521,7 +533,7 @@ class TestActivationKernels:
 class TestCombine:
     """The top-k combine: gather each slot's gemm2 row and sum in fixed slot
     order. It replaces ``c2[slot_row].view(t, topk, h).sum(1, dtype=float32)``,
-    which materialises a [t*topk, h] bf16 gather (94 MB at T=1024 with top-10
+    which materialises a [t*topk, h] bf16 gather (52 MB at T=1024 with top-10
     and h=2560) and reads it back once."""
 
     @staticmethod
@@ -564,6 +576,7 @@ class TestCombine:
                 (16, 10, 2560),
                 (64, 10, 2560),
                 (256, 10, 2560),
+                (1024, 10, 2560),
                 (1, 1, 128),
                 (3, 10, 640),
                 (37, 6, 384),
@@ -586,11 +599,37 @@ class TestCombine:
                     rep,
                 )
 
+    def test_combine_is_a_sequential_fp32_sum(self):
+        """The reference that cannot move: one thread per output element walking
+        k in slot order means the result must equal an explicit sequential fp32
+        accumulation, at ANY magnitudes. Torch's own order over the reduced axis
+        is a ReduceOp internal that changes with shape, so bit-equality with
+        sum(1, dtype=float32) is an observation about operands (the test above),
+        not a contract this kernel could break by being itself."""
+        for seed, (t, topk, h) in enumerate(
+            [(1, 10, 2560), (32, 10, 2560), (64, 10, 2560), (256, 10, 2560)]
+        ):
+            c2, slot_row = self._operands(t, topk, h, seed + 40, spread=True)
+            rows = slot_row.to(torch.int64).view(t, topk)
+            acc = torch.zeros(t, h, dtype=torch.float32, device=c2.device)
+            for k in range(topk):
+                acc += c2[rows[:, k]].float()
+            assert torch.equal(
+                w5a8_combine(c2, slot_row, topk).view(torch.uint8),
+                acc.to(torch.bfloat16).view(torch.uint8),
+            ), (t, topk, h, seed)
+
     def test_combine_error_is_order_only(self):
-        """Where the two disagree (measured: T >= 32 at h=2560), the fused kernel
-        must be no further from the exact fp64 sum than torch is -- i.e. the
-        difference is accumulation ORDER, not accuracy -- and the disagreement
-        must stay at the last-ulp level in element count."""
+        """Where the two disagree (measured: T >= 32 at h=2560 with spread
+        magnitudes), the fused kernel must be no further from the exact fp64 sum
+        than torch is -- i.e. the difference is accumulation ORDER, not accuracy
+        -- and the disagreement must stay at the last-ulp level in element count.
+
+        Every constant here is the 32-seed sweep of this geometry, not the three
+        seeds below (w5a8_combine_bound.py); each has at least 2x headroom.
+        A ratio alone is unusable: err_ref is 0 whenever torch happens to be
+        exact, and the measured worst ratio was then 7e22.
+        """
         for seed, (t, topk, h) in enumerate(
             [(32, 10, 2560), (256, 10, 2560), (1024, 10, 2560)]
         ):
@@ -614,15 +653,22 @@ class TestCombine:
             scale = exact.abs().clamp_min(1e-6)
             err_got = ((got - exact).abs() / scale).mean().item()
             err_ref = ((ref - exact).abs() / scale).mean().item()
-            assert err_got <= 1.5 * err_ref + 1e-9, (err_got, err_ref)
+            # Both errors are ~2e-7 (they share the final bf16 rounding, so only
+            # the order-induced extra rounding shows up). The factor of 8 covers a
+            # measured ratio of 4.0; the floor covers the err_ref == 0 case, where
+            # err_got stayed at or below 2.7e-7.
+            assert err_got <= 8 * err_ref + 1e-6, (err_got, err_ref)
             diff = got.to(torch.bfloat16) != ref.to(torch.bfloat16)
             frac = diff.float().mean().item()
+            # Measured max 4.9e-5.
             assert frac < 1e-4, frac
             # Every differing element must be a rounding step apart at ITS OWN
             # magnitude; a cancellation element (|sum| far below the terms) can
             # be more, so exclude those by the term-magnitude floor.
             terms = c2[slot_row.to(torch.int64)].float().view(t, topk, h).abs().amax(1)
             solid = ref.abs() > 1e-3 * terms
+            # step is HALF a bf16 ulp (2**floor(log2|x| - 8)), so 4.0 means 2 ulp.
+            # The sweep's max is exactly 2.000 -- one ulp -- on all three shapes.
             step = torch.ldexp(
                 torch.ones_like(ref), ref.abs().clamp_min(1e-30).log2().floor() - 8
             )
@@ -631,7 +677,44 @@ class TestCombine:
                 if (diff & solid).any()
                 else 0.0
             )
-            assert float(worst) <= 2.0, float(worst)
+            assert float(worst) <= 4.0, float(worst)
+
+    def test_combine_store_stays_inside_its_rows(self, monkeypatch):
+        """The store needs its own column bound: with h=640 the second tile is
+        512 lanes wide and only 128 live, so an unmasked store writes 384
+        elements past the row. Nothing else in the suite sees that -- deleting
+        the store mask left all six other combine tests green while
+        compute-sanitizer reported 12 invalid 8-byte writes for the same variant.
+
+        One token, and a second physical row behind it as the canary: padding the
+        columns instead would not work, because the kernel addresses OUT flat and
+        a column-padded view has the wrong strides."""
+        t, topk, h = 1, 2, 640  # h is not a multiple of the 512-wide column tile
+        c2, slot_row = self._operands(t, topk, h, 12)
+        real_empty, seen = torch.empty, []
+
+        def spy(*size, **kw):
+            if len(size) == 2 and size[0] == t and size[1] == h:
+                full = real_empty(t + 1, h, **kw)
+                full.view(torch.uint8).fill_(0xAA)
+                full[:t].zero_()  # the wrapper hands back uninitialized memory
+                seen.append(full)
+                return full[:t]
+            return real_empty(*size, **kw)
+
+        monkeypatch.setattr(torch, "empty", spy)
+        try:
+            out = w5a8_combine(c2, slot_row, topk)
+        finally:
+            monkeypatch.setattr(torch, "empty", real_empty)
+        # Non-empty interception: an empty `seen` would make the next loop vacuous.
+        assert len(seen) == 1, seen
+        for full in seen:
+            assert (full[t:].view(torch.uint8) == 0xAA).all(), "wrote past the row"
+        ref = (
+            c2[slot_row.to(torch.int64)].view(t, topk, h).sum(1, dtype=torch.float32)
+        ).to(torch.bfloat16)
+        assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
 
     def test_combine_read_set_is_exactly_the_claimed_rows(self):
         """Unclaimed rows may hold anything, including a previous CUDA-graph
@@ -654,20 +737,52 @@ class TestCombine:
         """slot_row is a caller-visible map, so a row outside the buffer is
         possible; torch's gather would read a negative index from the END of the
         buffer, silently mixing in another token's row. Contributing 0.0 is the
-        safe failure, and it is what the two-sided bound in the kernel gives."""
-        t, topk, h = 4, 2, 128
-        c2 = torch.ones(2 * topk, h, dtype=torch.bfloat16, device="cuda")
+        safe failure, and it is what the two-sided bound in the kernel gives.
+
+        The out-of-range rows have to read NON-ZERO bytes for this to test
+        anything: with a freshly cudaMalloc'd buffer the slack page is zero, so
+        removing the bound still produced the right answer. The pool below is
+        wider than the view handed to the kernel, so an unbounded read lands on
+        7.0 rows instead of on zeros."""
+        topk, h = 2, 128
+        # Row r of the pool holds the value r, so a read of any row -- including
+        # an out-of-range one -- is identifiable in the sum.
+        pool = (
+            torch.arange(6, dtype=torch.float32, device="cuda")[:, None]
+            .expand(6, h)
+            .to(torch.bfloat16)
+        )
+        c2 = pool[:4]  # 4 logical rows, physical rows 4 and 5 right past them
+        assert c2.is_contiguous(), "a copied view would hide the out-of-range rows"
         slot_row = torch.tensor(
-            [0, 1, 2, 3, 4, 5, 0, 1], dtype=torch.int32, device="cuda"
+            [0, 1, 4, 5, -1, 1, 0, 0], dtype=torch.int32, device="cuda"
         )
         got = w5a8_combine(c2, slot_row, topk).float()
-        # rows 4 and 5 are past the 4-row buffer, so token 2 sums nothing; a
-        # torch gather would have read rows -2 and -1, i.e. rows 2 and 3.
+        # token 0 = rows 0,1 -> 1.0.  token 1 = rows 4,5: past the buffer, so 0.0
+        # (9.0 without the upper bound).  token 2 = rows -1,1: a torch gather
+        # would alias -1 to row 3 and give 4.0, the bound makes it 1.0.
+        # token 3 = rows 0,0 -> 0.0.
+        assert got.shape == (4, h)
         assert torch.equal(
             got,
-            torch.tensor([[2.0], [2.0], [0.0], [2.0]], device="cuda")
-            .expand(t, h)
+            torch.tensor([[1.0], [0.0], [1.0], [0.0]], device="cuda")
+            .expand(4, h)
             .contiguous(),
+        )
+        assert pool[4, 0].item() == 4.0, "the sentinel rows must hold real data"
+        torch.cuda.synchronize()
+
+    def test_combine_accepts_a_strided_map(self):
+        """The kernel indexes the map flat, so a strided one must be normalised
+        (act_quant_scatter does the same). Without .contiguous() this reads
+        different rows and 1023 of 1024 outputs change."""
+        t, topk, h = 8, 2, 128
+        c2, packed = self._operands(2 * t, topk, h, 5)
+        even = packed[::2]
+        assert not even.is_contiguous(), "the fixture must actually be strided"
+        assert torch.equal(
+            w5a8_combine(c2, even, topk),
+            w5a8_combine(c2, even.contiguous(), topk),
         )
 
     def test_combine_rejects_bad_arguments(self):
@@ -704,9 +819,12 @@ class TestUninitializedGemmOutputs:
         g = torch.Generator(device="cpu").manual_seed(8)
         good = torch.randn(rows, 2 * i, generator=g).to(torch.bfloat16).cuda()
         valid = torch.zeros(rows, dtype=torch.bool, device="cuda")
-        valid[:8] = True
+        # NOT tile-aligned for the default BR=8: rows 5..7 of the first tile stay
+        # valid-False, so a kernel that skipped a whole tile on any invalid row
+        # would zero rows 0..4 too and fail the torch.equal below.
+        valid[:5] = True
         weights = torch.zeros(rows, dtype=torch.float32, device="cuda")
-        weights[:8] = 0.5
+        weights[:5] = 0.5
         for fill in (float("nan"), float("inf"), -float("nan")):
             c1 = good.clone()
             c1[~valid] = fill
@@ -718,11 +836,13 @@ class TestUninitializedGemmOutputs:
         # Rows the mask keeps must be untouched by the mask path.
         q_plain, s_plain = silu_mul_quant(good, weights, i)
         q_masked, s_masked = silu_mul_quant(good, weights, i, valid=valid)
-        assert torch.equal(q_plain[:8], q_masked[:8]) and torch.equal(
-            s_plain[:8], s_masked[:8]
+        assert torch.equal(q_plain[:5], q_masked[:5]) and torch.equal(
+            s_plain[:5], s_masked[:5]
         )
-        # An all-invalid row is exactly inert: zero codes and a zero scale.
-        assert (q_masked[8:] == 0).all() and (s_masked[8:] == 0).all()
+        # Rows 5..7 sit in the SAME tile as the valid rows and are still inert:
+        # zero codes and a zero scale.
+        assert (q_masked[5:] == 0).all() and (s_masked[5:] == 0).all()
+        assert not (q_masked[:5] == 0).all(), "the kept rows must be non-trivial"
 
 
 class TestRunner:

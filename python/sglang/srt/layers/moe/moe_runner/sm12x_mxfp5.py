@@ -115,11 +115,14 @@ def fused_experts_none_to_sm12x_w5a8(
     # slot -> sorted row, in flat (token, k) order; the combine reuses it.
     # GEMM1 on the expert-sorted stream: quantize each token row and write it
     # straight into its sorted row, so the GEMM reads contiguous bucket-padded A
-    # (one physical row per (token,k) slot) with no separate gather. Rows no slot
-    # claims hold whatever the allocator left; gemm1 turns them into garbage in
-    # the same rows, which silu_mul_quant's valid mask then discards. Zeroing c1
-    # instead costs a [tpad, 2I] bf16 fill per layer (the two fills together are
-    # 71.9 us at T=1024 on a PRO 6000; see the ReMe decode table).
+    # (one physical row per (token,k) slot) with no separate gather. c1 is
+    # uninitialized: rows of a spare tile keep the allocator's bytes, and rows
+    # inside a tile are written but only become meaningful once silu_mul_quant's
+    # valid mask zeroes them (measured: gemm1 zeroes the intra-tile padding rows
+    # itself, so the mask is what makes the activation payload depend on real
+    # data alone, not on what a CUDA-graph pool happened to hold). Zeroing c1
+    # instead costs a [tpad, 2I] bf16 fill per layer: the two fills together were
+    # 71.8 us at T=1024 on a PRO 6000, the ReMe decode table.
     a_buf, as_buf = act_quant_scatter(hidden, plan.slot_row, tpad, topk)
 
     c1 = torch.empty(tpad, n13, dtype=torch.bfloat16, device=dev)

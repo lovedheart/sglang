@@ -632,13 +632,15 @@ def _silu_mul_quant_kernel(
     # and so diverges from torch's reciprocal multiply on 53% of groups.
     y = tl.math.div_rn(gate, 1.0 + libdevice.exp(-gate)) * up
     if HAS_VALID:
-        # Bucket-padding rows read whatever gemm1 left in C1 (it is uninitialized
-        # here, and spare tiles do not write their rows at all), so y can be any
-        # bf16 pattern including NaN. Zeroing it reproduces exactly what a
-        # zeroed C1 produced (y = 0 -> scale = the 1e-12 floor -> s*W = 0 and
-        # codes 0), and keeps NaN from reaching gemm2's codes at all: W is 0 on
-        # those rows, but tl.max over a NaN y would poison the row's scale, and
-        # a NaN code times a zero scale is NaN, not 0.
+        # c1 is uninitialized and gemm1 leaves a row unwritten whenever its tile
+        # is a spare one, so an unused row can hold any bf16 pattern. Activating
+        # it is not harmless: measured, a NaN y leaves this group's scale at the
+        # floor (tl.max ignores NaN) but writes 0x7F -- e4m3's NaN encoding --
+        # into every code byte of the row, and a +inf y gives an inf scale,
+        # which is inf * W == inf * 0 == NaN once the router weight rides it.
+        # Zeroing y is what a zeroed c1 used to produce (y = 0 -> scale = the
+        # 1e-12 floor -> stored scale 0 and codes 0), so the intermediates stay
+        # a function of real data instead of of stale bytes.
         v = tl.load(VALID + rows, mask=m, other=0)
         y = tl.where(v[:, None] != 0, y, 0.0)
     s = tl.maximum(tl.max(tl.abs(y), 1) / _E4M3_MAX, _MIN_ACT_SCALE)
@@ -717,10 +719,12 @@ def _combine_kernel(
     cb = tl.program_id(1)
     cols = cb * BS + tl.arange(0, BS)
     cm = cols < h
-    # Fixed slot order with fp32 accumulation, which is also the order torch's
-    # sum(1, dtype=float32) takes over [t, topk, h] (each output element is
-    # reduced by one lane walking k), so this is bit-identical to it -- and, like
-    # it, atomic-free, so a repeated batch repeats bit for bit.
+    # One thread per output element, walking k in order with fp32 accumulation,
+    # and atomic-free: the reduction is therefore a fixed function of the slot
+    # rows, so a repeated batch repeats bit for bit. Note that this order is the
+    # kernel's own, not torch's -- measured, torch's fp32 sum over the middle
+    # axis of [t, topk, h] is neither this nor any single fixed order, so it can
+    # differ from this by ~1 ulp where a top-k sum cancels.
     acc = tl.zeros([BS], dtype=tl.float32)
     base = tok * topk
     for k in range(topk):
@@ -739,9 +743,10 @@ def w5a8_combine(c2: torch.Tensor, slot_row: torch.Tensor, topk: int) -> torch.T
 
     Replaces ``c2[slot_row].view(t, topk, h).sum(1, dtype=torch.float32)
     .to(torch.bfloat16)``, which materialises the whole gather first -- [t*topk,
-    h] bf16, 94 MB at T=1024 with top-10 and h=2560 -- and reads it back exactly
-    once. Accumulation order and width are unchanged, so the result is
-    bit-identical to that expression (checked in tests).
+    h] bf16, 52 MB at T=1024 with top-10 and h=2560 -- and reads it back exactly
+    once. The accumulation order and width are what a fixed-order reference
+    produces, so the result repeats bit for bit; against torch it is equal on
+    same-scale operands and within ~1 ulp on a few cancelling ones.
     """
     if c2.ndim != 2 or c2.dtype != torch.bfloat16:
         raise ValueError(
@@ -756,6 +761,9 @@ def w5a8_combine(c2: torch.Tensor, slot_row: torch.Tensor, topk: int) -> torch.T
     n = slot_row.numel()
     t = n // topk
     c2 = c2.contiguous()  # the kernel addresses it flat as [rows, h]
+    # A strided map would be indexed as if it were packed, silently reading the
+    # wrong rows, so normalise it like act_quant_scatter does.
+    slot_row = slot_row.contiguous()
     out = torch.empty(t, h, dtype=torch.bfloat16, device=c2.device)
     bs = min(triton.next_power_of_2(h), 512)
     _combine_kernel[(t, triton.cdiv(h, bs))](c2, slot_row, out, rows, h, topk, BS=bs)
