@@ -440,6 +440,24 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_scale, extra_weight_attrs)
         w2_scale.quant_method = "group"
 
+        # An NVFP4 checkpoint also carries the per-tensor globals of the payload this
+        # method replaces, and qwen4_exp's loader raises KeyError on a checkpoint
+        # tensor with no parameter -- which killed the server at the first W5A8
+        # layer. They get a parameter here and are dropped: the W5A8 kernels read
+        # the ue8m0 grid above, never a global scale.
+        w13_global = torch.nn.Parameter(
+            torch.zeros(layer.num_local_experts, 2, dtype=torch.float32),
+            requires_grad=False,
+        )
+        layer.register_parameter("w13_weight_scale_2", w13_global)
+        set_weight_attrs(w13_global, {"weight_loader": _discard_weight})
+        w2_global = torch.nn.Parameter(
+            torch.zeros(layer.num_local_experts, dtype=torch.float32),
+            requires_grad=False,
+        )
+        layer.register_parameter("w2_weight_scale_2", w2_global)
+        set_weight_attrs(w2_global, {"weight_loader": _discard_weight})
+
     def _requant_from_bf16(self, layer: torch.nn.Module, layer_id: int) -> None:
         """Fill the packed payload and ue8m0 scales from a BF16 checkpoint.
 

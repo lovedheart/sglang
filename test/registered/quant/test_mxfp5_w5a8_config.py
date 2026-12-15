@@ -706,6 +706,29 @@ class TestMxfp5W5A8Requant(CustomTestCase):
         ):
             self.assertTrue(torch.equal(a, b), f"{name} differs by source layout")
 
+    def test_the_layer_keeps_a_home_for_checkpoint_global_scales(self):
+        """A W5A8 layer served over an NVFP4 checkpoint still meets the payload's
+        per-tensor globals. qwen4_exp's loader hard-fails on a checkpoint tensor
+        with no parameter, so the arm must register them -- and ignore the value,
+        which is why a checkpoint with no globals at all stays fine.
+
+        Red before the fix: neither `w13_weight_scale_2` nor `w2_weight_scale_2`
+        was created, and the server died at the first W5A8 layer."""
+        for spec in ("", "0", "7"):  # every layer, this layer, some other layer
+            with envs.SGLANG_SM12X_MXFP5_LAYERS.override(spec):
+                method, layer = self._method(), self._layer()
+                self._create(method, layer)
+                params = dict(layer.named_parameters())
+            w13 = params["w13_weight_scale_2"]
+            w2 = params["w2_weight_scale_2"]
+            self.assertEqual(tuple(w13.shape), (self.EXPERTS, 2))
+            self.assertEqual(tuple(w2.shape), (self.EXPERTS,))
+            w13.weight_loader(w13, torch.full((1,), 4.0), "w13_weight_scale_2", "w1", 0)
+            w2.weight_loader(w2, torch.full((1,), 4.0), "w2_weight_scale_2", "", 0)
+            self.assertEqual(w13.sum().item(), 0.0, "a global scale was kept")
+            self.assertEqual(w2.sum().item(), 0.0, "a global scale was kept")
+
+    def test_requant_reports_a_stacked_source_with_too_few_experts(self):
         """A stacked source shorter than the layer must be named, not raised as a
         bare IndexError out of the slice."""
         import json
