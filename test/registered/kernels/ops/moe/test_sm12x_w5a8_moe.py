@@ -6,6 +6,9 @@ residual is kernel-path error plus bf16 output rounding (measured floor
 
 from __future__ import annotations
 
+import ast
+import inspect
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -17,6 +20,7 @@ register_cuda_ci(est_time=60, stage="base-b", runner_config="1-gpu-small")
 if not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)):
     pytest.skip("W5A8 cubin is sm_120a", allow_module_level=True)
 
+from sglang.kernels.ops.moe import sm12x_w5a8_moe
 from sglang.kernels.ops.moe.sm12x_w5a8_moe import (
     _TILE_M,
     act_quant_scatter,
@@ -177,6 +181,35 @@ class TestDense:
 
 
 class TestGrouped:
+    def test_kernel_entry_points_keep_their_debug_decorator(self):
+        """:func:`debug_kernel_api` returns the function UNCHANGED when
+        SGLANG_KERNEL_API_LOGLEVEL is 0 (kernel_api_logging.py:408), so at the
+        default level a lost decorator leaves nothing for introspection or the
+        suite to see. Inserting a helper between the decorator and its ``def``
+        once left ``w5a8_gemm`` bare, which is precisely the state in which you
+        want the logging to exist: debugging a kernel crash. Checked on the AST,
+        because the live object is indistinguishable from the undecorated one
+        until logging is turned on."""
+        tree = ast.parse(inspect.getsource(sm12x_w5a8_moe))
+        decorators = {
+            node.name: [ast.unparse(d) for d in node.decorator_list]
+            for node in tree.body
+            if isinstance(node, ast.FunctionDef)
+        }
+        for name in (
+            "w5a8_gemm",
+            "w5a8_moe_grouped",
+            "act_quant_scatter",
+            "silu_mul_quant",
+            "w5a8_combine",
+        ):
+            assert "debug_kernel_api" in decorators[name], (
+                f"{name} lost its @debug_kernel_api"
+            )
+        assert decorators["_require_flat"] == [], (
+            "a helper inserted above a decorated function tends to steal its decorator"
+        )
+
     def test_cubin_wrappers_reject_strided_arguments(self):
         """The cubin wrappers must refuse a strided view, naming the argument,
         before they allocate.
@@ -774,8 +807,8 @@ class TestCombine:
                 worsts.append(((got - ref).abs() / step)[sel])
         # Pooled over the loop, and with the sample size asserted: at the shipped
         # seeds the per-shape selection is only 1, 5 and 13 elements out of
-        # 81920 / 655360 / 2621440, and it is empty on 18/32 seeds at T=32 -- a
-        # max over one element, or over nothing, is not a bound.
+        # t*topk*h = 819200 / 6553600 / 26214400, and it is empty on 18/32 seeds
+        # at T=32 -- a max over one element, or over nothing, is not a bound.
         assert n_sel >= 8, f"only {n_sel} differing elements to measure"
         worst = torch.cat(worsts).max().item()
         # Measured max exactly 2.000 (one ulp); 4.0 leaves one ulp of headroom.

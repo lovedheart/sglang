@@ -143,10 +143,13 @@ def _require_flat(**tensors: torch.Tensor) -> None:
         `Bp` reshape, and names the offending argument in a ValueError the
         caller can read, instead of a C++ InternalError from inside the matcher;
       * on the grouped path, `Bp` arrives as [E, N, 5K/8] and is reshaped to
-        [E*N, 5K/8] BEFORE the binding ever sees it, and reshape copies a
-        non-contiguous input -- correct values, but a silent GiB allocation and
-        copy on every layer call. This is the one case the binding could not
-        have caught.
+        [E*N, 5K/8] BEFORE the binding ever sees it. `reshape` returns a view
+        when the layout allows one and copies when it does not; in the copy case
+        the binding is handed a clean contiguous tensor and can no longer
+        object -- measured: slicing the expert axis reshapes to a contiguous
+        [E*N, 5K/8] on fresh storage, while a last-dim slice stays a strided
+        view the binding still rejects. Only the copy case escapes it, and
+        checking before the reshape covers both.
     It raises rather than calling .contiguous() so a caller mistake stays a
     traceback instead of turning into a memory blow-up.
     """
@@ -155,8 +158,8 @@ def _require_flat(**tensors: torch.Tensor) -> None:
             raise ValueError(
                 f"{name} must be contiguous: the cubin indexes it flat, so a "
                 f"strided view of {tuple(t.shape)} would read the wrong elements "
-                "(the binding rejects it too, but only after the allocations "
-                "below)"
+                "(the binding rejects non-contiguous tensors too, but later and "
+                "without naming the argument)"
             )
 
 
