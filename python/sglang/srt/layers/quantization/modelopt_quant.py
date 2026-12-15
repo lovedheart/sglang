@@ -386,7 +386,7 @@ class ModelOptQuantConfig(QuantizationConfig):
                 return None
             method = Moe(self)
             if isinstance(method, ModelOptNvFp4FusedMoEMethod):
-                _mxfp6_env_tag(method, prefix)
+                return _tag_sm12x_moe_method(method, prefix)
             return method
         return None
 
@@ -909,6 +909,22 @@ def _expert_weight_key(weight_map: Dict[str, Any], layer_id: int, suffix: str):
     )
 
 
+def _tag_sm12x_moe_method(method, prefix: str):
+    """The MoE method to use for ``prefix``: normally ``method`` itself, tagged
+    for the sm12x MXFP6 arm when SGLANG_SM12X_MXFP6_LAYERS names the layer. A
+    layer named by SGLANG_SM12X_MXFP5_LAYERS gets the W5A8 method instead, which
+    brings its own runner -- that is what lets one model run some MoE layers on
+    the W5A8 kernels and the rest on NVFP4 or MXFP6 under a single
+    --moe-runner-backend."""
+    from sglang.srt.layers.quantization.mxfp5_w5a8 import sm12x_mxfp5_method
+
+    mxfp5 = sm12x_mxfp5_method(prefix, method)
+    if mxfp5 is not None:
+        return mxfp5
+    _mxfp6_env_tag(method, prefix)
+    return method
+
+
 def _mxfp6_env_tag(method, prefix: str) -> None:
     """Tag a W4A16/NVFP4 MoE method to be requantized to MXFP6 from
     ``SGLANG_SM12X_BF16_SRC`` at load time when its layer id is listed
@@ -918,10 +934,12 @@ def _mxfp6_env_tag(method, prefix: str) -> None:
     spec = envs.SGLANG_SM12X_MXFP6_LAYERS.get()
     if not spec or _is_draft_moe_prefix(prefix):
         return
+    from sglang.srt.layers.quantization.mxfp5_w5a8 import parse_layer_ids
+
     m = _MXFP6_MOE_LAYER_RE.search(prefix)
-    if m is not None and int(m.group(1)) in {
-        int(v) for v in spec.replace(" ", "").split(",")
-    }:
+    if m is not None and int(m.group(1)) in parse_layer_ids(
+        spec, "SGLANG_SM12X_MXFP6_LAYERS"
+    ):
         method.mxfp6_env_layer_id = int(m.group(1))
 
 
@@ -1394,15 +1412,18 @@ class ModelOptMixedPrecisionConfig(ModelOptQuantConfig):
                     )
                 method = ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
                 method.mxfp6_baked_layer_id = int(m.group(1))
-                return method
+                # Routed like any other MoE layer so that a layer the
+                # checkpoint baked as MXFP6 and the env asked for as W5A8 is a
+                # conflict instead of a silently dropped request.
+                return _tag_sm12x_moe_method(method, prefix)
             if quant_algo == "NVFP4":
-                method = ModelOptNvFp4FusedMoEMethod(self.nvfp4_config)
-                _mxfp6_env_tag(method, prefix)
-                return method
+                return _tag_sm12x_moe_method(
+                    ModelOptNvFp4FusedMoEMethod(self.nvfp4_config), prefix
+                )
             if quant_algo == "W4A16_NVFP4":
-                method = ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config)
-                _mxfp6_env_tag(method, prefix)
-                return method
+                return _tag_sm12x_moe_method(
+                    ModelOptNvFp4FusedMoEMethod(self.nvfp4a16_config), prefix
+                )
             if quant_algo == "Q8_0":
                 raise ValueError("ModelOpt Q8_0 experts are not supported")
             if quant_algo == "IQ2_XXS":
@@ -2057,9 +2078,7 @@ class ModelOptFp4Config(ModelOptQuantConfig):
             if isinstance(layer, FusedMoE):
                 if self.is_layer_excluded(prefix):
                     return None
-                method = ModelOptNvFp4FusedMoEMethod(self)
-                _mxfp6_env_tag(method, prefix)
-                return method
+                return _tag_sm12x_moe_method(ModelOptNvFp4FusedMoEMethod(self), prefix)
             return None
 
         return self._get_quant_method(

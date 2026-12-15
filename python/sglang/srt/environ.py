@@ -1761,11 +1761,16 @@ class Envs:
     # no layer at all, so an id list is required.  Requires
     # SGLANG_SM12X_BF16_SRC.
     SGLANG_SM12X_MXFP6_LAYERS = EnvStr(None)
-    # Same, for the W5A8 (E2M2 weights + e4m3 activations) arm: which layers
-    # --quantization mxfp5_w5a8 builds from BF16 on the fly.  Unset disables
-    # the arm; an empty value quantizes every MoE layer (unlike the MXFP6
-    # list above, which needs at least one id).  Requires SGLANG_SM12X_BF16_SRC.
-    SGLANG_SM12X_W5A8_LAYERS = EnvStr(None)
+    # Same, for the W5A8 / MXFP5 arm (E2M2 weights + e4m3 activations): which
+    # layers build their packed payload from BF16 on the fly.  Unset disables
+    # the arm; an empty value covers every MoE layer (unlike the MXFP6 list
+    # above, which needs at least one id).  Requires SGLANG_SM12X_BF16_SRC.
+    # Works under --quantization mxfp5_w5a8 and, listing ids, under a
+    # sm12x_nvfp4_bf16 model, where each listed layer takes the W5A8 kernels
+    # while the rest keep NVFP4.  A layer listed in both arms is an error.
+    SGLANG_SM12X_MXFP5_LAYERS = EnvStrWithAlias(
+        None, deprecated_name="SGLANG_SM12X_W5A8_LAYERS"
+    )
     # Directory of the original BF16 checkpoint (model.safetensors.index.json)
     # the SM12x MXFP6 and W5A8 layers are quantized from at load time;
     # requantizing from the served low-bit weights would stack their error on

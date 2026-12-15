@@ -25,14 +25,18 @@ import json
 import logging
 import os
 import re
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 import torch
 
 from sglang.kernels.ops.moe.sm12x_w5a8_moe import quantize_w5a8
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerConfig
-from sglang.srt.layers.moe.utils import get_moe_runner_backend
+from sglang.srt.layers.moe.utils import (
+    MoeRunnerBackend,
+    get_moe_a2a_backend,
+    get_moe_runner_backend,
+)
 from sglang.srt.layers.quantization.base_config import (
     FusedMoEMethodBase,
     QuantizationConfig,
@@ -83,8 +87,29 @@ def _packed_cols(k: int, what: str) -> int:
 
 _W5A8_MOE_LAYER_RE = re.compile(r"layers\.(\d+)\.mlp\.experts$")
 # A speculative-decode (MTP/NEXTN) subtree renumbers its layers from 0, so the
-# ids in SGLANG_SM12X_W5A8_LAYERS name the target model, never the draft.
+# ids in SGLANG_SM12X_MXFP5_LAYERS name the target model, never the draft.
 _DRAFT_MOE_PREFIX_RE = re.compile(r"(?:^|\.)mtp\.")
+
+
+_LAYER_ID_RE = re.compile(r"[0-9]+")
+
+
+def parse_layer_ids(spec: str, name: str) -> Set[int]:
+    """The layer ids in a comma-separated env value like ``"5,6,7"``. Spaces and
+    empty fields are ignored (``"5, 6,"`` is the same list); anything else raises
+    naming ``name``, so a typo is never read as a different layer -- ``int()``
+    alone would accept ``"-1"`` (which names no layer, so the request would be
+    silently dropped) and ``"1_0"`` (which is 10). Both SM12x arms parse their
+    list with this so that they cannot disagree about which ids a value names."""
+    ids: Set[int] = set()
+    for token in spec.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        if _LAYER_ID_RE.fullmatch(token) is None:
+            raise ValueError(f"{name} lists {token!r}, which is not a layer id.")
+        ids.add(int(token))
+    return ids
 
 
 def _w5a8_requant_layer_id(prefix: str) -> int:
@@ -92,7 +117,7 @@ def _w5a8_requant_layer_id(prefix: str) -> int:
 
     Gating on the module prefix (not the runtime layer id) is what keeps a
     draft model, whose single layer also carries id 0, off this arm.  An unset
-    ``SGLANG_SM12X_W5A8_LAYERS`` turns the path off; an empty value covers every
+    ``SGLANG_SM12X_MXFP5_LAYERS`` turns the path off; an empty value covers every
     MoE layer; any other value lists the ids.  Both that list and
     ``SGLANG_SM12X_BF16_SRC`` are required -- naming layers without a weight
     source is a configuration mistake, so it warns instead of quietly serving
@@ -101,22 +126,62 @@ def _w5a8_requant_layer_id(prefix: str) -> int:
     match = _W5A8_MOE_LAYER_RE.search(prefix)
     if match is None or _DRAFT_MOE_PREFIX_RE.search(prefix):
         return -1
-    spec = envs.SGLANG_SM12X_W5A8_LAYERS.get()
+    spec = envs.SGLANG_SM12X_MXFP5_LAYERS.get()
     if spec is None:
         return -1
     layer_id = int(match.group(1))
-    if spec.strip() and layer_id not in {
-        int(v) for v in spec.replace(" ", "").split(",") if v
-    }:
+    if spec.strip() and layer_id not in parse_layer_ids(
+        spec, "SGLANG_SM12X_MXFP5_LAYERS"
+    ):
         return -1
     if not envs.SGLANG_SM12X_BF16_SRC.get():
         logger.warning_once(
-            f"SGLANG_SM12X_W5A8_LAYERS selects MoE layer {layer_id}, but "
-            "SGLANG_SM12X_BF16_SRC is unset; the layer falls back to the served "
-            "checkpoint, so only a checkpoint that is already W5A8 can load it."
+            f"SGLANG_SM12X_MXFP5_LAYERS selects MoE layer {layer_id}, but "
+            "SGLANG_SM12X_BF16_SRC is unset, so its experts load from the "
+            "served checkpoint instead of being requantized from that source."
         )
         return -1
     return layer_id
+
+
+def _mxfp6_lists(layer_id: int) -> bool:
+    """Whether SGLANG_SM12X_MXFP6_LAYERS names this layer id. An unset or empty
+    value names none, which is the opposite of the W5A8 list, where empty means
+    every MoE layer."""
+    spec = envs.SGLANG_SM12X_MXFP6_LAYERS.get() or ""
+    return layer_id in parse_layer_ids(spec, "SGLANG_SM12X_MXFP6_LAYERS")
+
+
+def sm12x_mxfp5_method(prefix: str, host_method) -> Optional[Mxfp5W5A8MoEMethod]:
+    """The W5A8 method for a MoE layer listed in SGLANG_SM12X_MXFP5_LAYERS, or
+    None, so a model whose checkpoint is NVFP4 (or whose other MoE layers take
+    the MXFP6 arm) can run the listed layers on the W5A8 kernels. It works
+    because each layer builds its own runner in ``create_moe_runner``, so the
+    model's global ``--moe-runner-backend`` only describes the layers that do
+    not take this method. ``host_method`` is the method the checkpoint asked
+    for: its runner is this layer's host, and a checkpoint that already declares
+    MXFP6 for the layer conflicts with the request, like the MXFP6 env list does.
+    """
+    layer_id = _w5a8_requant_layer_id(prefix)
+    if layer_id < 0:
+        return None
+    claimed_by = (
+        "SGLANG_SM12X_MXFP6_LAYERS"
+        if _mxfp6_lists(layer_id)
+        else (
+            "the checkpoint's MXFP6 declaration"
+            if getattr(host_method, "mxfp6_baked_layer_id", None) is not None
+            else None
+        )
+    )
+    if claimed_by is not None:
+        raise ValueError(
+            f"MoE layer {layer_id} is claimed by both SGLANG_SM12X_MXFP5_LAYERS "
+            f"and {claimed_by}; pick one arm per layer."
+        )
+    return Mxfp5W5A8MoEMethod(
+        prefix=prefix, host_runner_backend=host_method._moe_runner_backend
+    )
 
 
 def _discard_weight(*args, **kwargs) -> None:
@@ -204,25 +269,44 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
 
     The checkpoint's layout already is the kernel's layout -- 32x32 scale
     blocks, gate rows ahead of up rows -- so loading is a copy and there is no
-    dequantization or repacking step.
+    dequantization or repacking step. Reached either as the model's method
+    (``--quantization mxfp5_w5a8``) or per layer on an NVFP4 model, where
+    ``SGLANG_SM12X_MXFP5_LAYERS`` picks the layers and every other MoE layer
+    keeps the checkpoint's own method.
     """
 
-    def __init__(self, prefix: str):
+    def __init__(self, prefix: str, *, host_runner_backend: Any = None):
+        """``host_runner_backend`` is what the rest of the model runs: passed by
+        ``sm12x_mxfp5_method`` when a listed layer joins a ``sm12x_nvfp4_bf16``
+        model, which stays on its own kernels while this one runs the W5A8 ones
+        (each layer makes its own runner). Left unset for
+        ``--quantization mxfp5_w5a8``, where the global backend has to be
+        ``sm12x_mxfp5`` itself. Both cases need ``SGLANG_SM12X_BF16_SRC``
+        whenever the served checkpoint is not already W5A8."""
         super().__init__()
         self.prefix = prefix
-        moe_runner_backend = get_moe_runner_backend()
-        if not moe_runner_backend.is_sm12x_mxfp5():
+        backend = host_runner_backend or get_moe_runner_backend()
+        if backend.is_sm12x_mxfp5():
+            self._moe_runner_backend = backend
+        elif host_runner_backend is not None and backend.is_sm12x_nvfp4_bf16():
+            self._moe_runner_backend = MoeRunnerBackend.SM12X_MXFP5
+        else:
+            if host_runner_backend is not None:
+                raise NotImplementedError(
+                    "SGLANG_SM12X_MXFP5_LAYERS selects an MoE layer, but the "
+                    f"host model runs --moe-runner-backend {backend.value}; the "
+                    "W5A8 arm only hosts on sm12x_nvfp4_bf16."
+                )
             raise NotImplementedError(
                 "quantization=mxfp5_w5a8 has no weight path outside the W5A8 "
                 f"kernels; run with --moe-runner-backend sm12x_mxfp5 (got "
-                f"{moe_runner_backend.value})."
+                f"{backend.value})."
             )
         if not get_platform().is_sm120:
             raise NotImplementedError(
                 "moe_runner_backend=sm12x_mxfp5 requires an SM120/SM121 "
                 "(Blackwell GeForce / RTX PRO) GPU."
             )
-        self._moe_runner_backend = moe_runner_backend
 
     def create_weights(
         self,
@@ -488,6 +572,19 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
                 raise NotImplementedError(
                     f"mxfp5_w5a8's fused kernel does not support {name}."
                 )
+        if moe_runner_config.num_fused_shared_experts:
+            raise NotImplementedError(
+                "mxfp5_w5a8 runs shared experts outside the fused kernel, but "
+                f"{moe_runner_config.num_fused_shared_experts} of them are "
+                "fused into this layer; serve with "
+                "--disable-shared-experts-fusion."
+            )
+        a2a_backend = get_moe_a2a_backend()
+        if not a2a_backend.is_none():
+            raise NotImplementedError(
+                "mxfp5_w5a8's fused kernel is registered for the none "
+                f"dispatcher only (got --moe-a2a-backend {a2a_backend.value})."
+            )
         self.runner = MoeRunner(self._moe_runner_backend, moe_runner_config)
 
     def apply(
