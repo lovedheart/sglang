@@ -619,6 +619,41 @@ class TestCombine:
                 acc.to(torch.bfloat16).view(torch.uint8),
             ), (t, topk, h, seed)
 
+    def test_combine_order_is_pinned_by_a_cancelling_pair(self):
+        """A sequential reference only pins the ORDER if the other order gives a
+        different answer, and on random operands it usually does not: measured,
+        a reversed k walk is invisible on 32/32 seeds at t=1 and 15/32 at t=32,
+        which is why this fixture is built rather than sampled.
+
+        Slots 0 and 1 are +-2**26, where one fp32 ulp is 4, and the remaining
+        slots are 0.1. Walking up k cancels the pair first, so the eight smalls
+        survive (0.80078125); walking down k adds them onto 2**26 first, which
+        loses them all, and the pair then leaves exactly 0.0. Every element
+        discriminates, with no seed involved."""
+        t, topk, h = 4, 10, 128
+        c2 = torch.zeros(t * topk, h, dtype=torch.bfloat16, device="cuda")
+        slot_row = torch.arange(t * topk, dtype=torch.int32, device="cuda")
+        view = c2.view(t, topk, h)
+        view[:, 0] = 2.0**26
+        view[:, 1] = -(2.0**26)
+        view[:, 2:] = 0.1
+        rows = slot_row.to(torch.int64).view(t, topk)
+        fwd = torch.zeros(t, h, dtype=torch.float32, device="cuda")
+        rev = torch.zeros(t, h, dtype=torch.float32, device="cuda")
+        for k in range(topk):
+            fwd += c2[rows[:, k]].float()
+        for k in reversed(range(topk)):
+            rev += c2[rows[:, k]].float()
+        fwd, rev = fwd.to(torch.bfloat16), rev.to(torch.bfloat16)
+        # Non-vacuity of the reference pair itself: if these ever agree, the
+        # assertion below compares the kernel against a reference it cannot
+        # distinguish from its opposite and the order is no longer pinned.
+        assert not torch.equal(fwd, rev), "the fixture stopped discriminating order"
+        assert (fwd != rev).all()
+        assert float(fwd[0, 0]) == 0.80078125 and float(rev[0, 0]) == 0.0
+        got = w5a8_combine(c2, slot_row, topk)
+        assert torch.equal(got, fwd), "the k walk is no longer slot order"
+
     def test_combine_error_is_order_only(self):
         """Where the two disagree (measured: T >= 32 at h=2560 with spread
         magnitudes), the fused kernel must be no further from the exact fp64 sum
@@ -630,6 +665,7 @@ class TestCombine:
         A ratio alone is unusable: err_ref is 0 whenever torch happens to be
         exact, and the measured worst ratio was then 7e22.
         """
+        n_sel, worsts = 0, []
         for seed, (t, topk, h) in enumerate(
             [(32, 10, 2560), (256, 10, 2560), (1024, 10, 2560)]
         ):
@@ -672,18 +708,24 @@ class TestCombine:
             step = torch.ldexp(
                 torch.ones_like(ref), ref.abs().clamp_min(1e-30).log2().floor() - 8
             )
-            worst = (
-                ((got - ref).abs() / step)[diff & solid].max()
-                if (diff & solid).any()
-                else 0.0
-            )
-            assert float(worst) <= 4.0, float(worst)
+            sel = diff & solid
+            n_sel += int(sel.sum())
+            if sel.any():
+                worsts.append(((got - ref).abs() / step)[sel])
+        # Pooled over the loop, and with the sample size asserted: at the shipped
+        # seeds the per-shape selection is only 1, 5 and 13 elements out of
+        # 81920 / 655360 / 2621440, and it is empty on 18/32 seeds at T=32 -- a
+        # max over one element, or over nothing, is not a bound.
+        assert n_sel >= 8, f"only {n_sel} differing elements to measure"
+        worst = torch.cat(worsts).max().item()
+        # Measured max exactly 2.000 (one ulp); 4.0 leaves one ulp of headroom.
+        assert worst <= 4.0, worst
 
     def test_combine_store_stays_inside_its_rows(self, monkeypatch):
         """The store needs its own column bound: with h=640 the second tile is
         512 lanes wide and only 128 live, so an unmasked store writes 384
         elements past the row. Nothing else in the suite sees that -- deleting
-        the store mask left all six other combine tests green while
+        the store mask left every other combine test green while
         compute-sanitizer reported 12 invalid 8-byte writes for the same variant.
 
         One token, and a second physical row behind it as the canary: padding the
@@ -813,6 +855,26 @@ class TestUninitializedGemmOutputs:
     spare tiles unwritten, and a CUDA graph replays over pool memory that holds
     the previous batch. Nothing may read those bytes -- silu_mul_quant masks by
     plan.valid_rows and the combine reads only claimed rows."""
+
+    def test_silu_normalises_a_strided_valid_map(self):
+        """VALID is indexed by row, so a strided view has to be normalised the
+        way c1 and weights are. Measured before the fix: an all-True [rows] view
+        with stride 2 passed the shape guard (1-D, right numel) and zeroed every
+        odd row, because the kernel walked the storage prefix instead."""
+        rows, i = 16, 256
+        g = torch.Generator(device="cpu").manual_seed(1)
+        c1 = torch.randn(rows, 2 * i, generator=g).to(torch.bfloat16).cuda()
+        weights = torch.full((rows,), 0.5, dtype=torch.float32, device="cuda")
+        base = torch.ones(2 * rows, dtype=torch.bool, device="cuda")
+        base[1::2] = False
+        strided = base[::2]  # all True, 1-D, numel == rows, stride 2
+        assert not strided.is_contiguous() and bool(strided.all())
+        q_s, s_s = silu_mul_quant(c1, weights, i, valid=strided)
+        q_c, s_c = silu_mul_quant(c1, weights, i, valid=strided.contiguous())
+        assert torch.equal(q_s, q_c) and torch.equal(s_s, s_c), (
+            "a strided valid map masked rows by storage position, not by view"
+        )
+        assert (q_s != 0).any(), "an all-valid map must leave real codes"
 
     def test_silu_ignores_garbage_on_invalid_rows(self):
         rows, i = 32, 256

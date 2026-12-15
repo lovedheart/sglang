@@ -634,13 +634,14 @@ def _silu_mul_quant_kernel(
     if HAS_VALID:
         # c1 is uninitialized and gemm1 leaves a row unwritten whenever its tile
         # is a spare one, so an unused row can hold any bf16 pattern. Activating
-        # it is not harmless: measured, a NaN y leaves this group's scale at the
-        # floor (tl.max ignores NaN) but writes 0x7F -- e4m3's NaN encoding --
-        # into every code byte of the row, and a +inf y gives an inf scale,
-        # which is inf * W == inf * 0 == NaN once the router weight rides it.
-        # Zeroing y is what a zeroed c1 used to produce (y = 0 -> scale = the
-        # 1e-12 floor -> stored scale 0 and codes 0), so the intermediates stay
-        # a function of real data instead of of stale bytes.
+        # it is not harmless. Measured: a NaN y makes tl.max(tl.abs(y)) NaN,
+        # tl.maximum(NaN, floor) then lands the group scale on the floor, and
+        # every code byte of the row becomes 0x7F -- e4m3's NaN encoding; a NaN
+        # mixed into otherwise finite lanes is the one case tl.max ignores. A
+        # +inf y instead gives an inf scale, which is inf * W == inf * 0 == NaN
+        # once the router weight rides it. Zeroing y is what a zeroed c1 produced
+        # (y = 0 -> scale = the 1e-12 floor -> stored scale 0 and codes 0), so
+        # the intermediates stay a function of real data instead of stale bytes.
         v = tl.load(VALID + rows, mask=m, other=0)
         y = tl.where(v[:, None] != 0, y, 0.0)
     s = tl.maximum(tl.max(tl.abs(y), 1) / _E4M3_MAX, _MIN_ACT_SCALE)
@@ -662,8 +663,9 @@ def silu_mul_quant(
     ``c1`` is gemm1's output, gate and up halves side by side (``i`` columns
     each); ``weights`` is the plan's per-sorted-row router weight. The weight
     rides the activation scale (the GEMM is linear in it), so the combine stays
-    a plain sum. A padding row has weight 0, so its scale is 0 and gemm2 zeroes
-    its contribution regardless of what its codes hold.
+    a plain sum. A padding row's weight is 0, which zeroes its contribution --
+    but only while its scale really is 0, which is what ``valid`` guarantees: an
+    inf row would store inf * 0 == NaN instead.
 
     ``valid`` (the plan's ``valid_rows``) lets ``c1`` be uninitialized: rows the
     plan does not use are forced to y = 0 instead of activating whatever bytes
@@ -688,6 +690,11 @@ def silu_mul_quant(
     # the scale multiply happens in fp32, so a non-fp32 map would change it.
     c1 = c1.contiguous()
     weights = weights.float().contiguous()
+    # The kernel indexes VALID by row, so a strided view would be read as its
+    # storage prefix: measured, an all-True [rows] view with stride 2 zeroed
+    # every odd row instead of none.
+    if valid is not None:
+        valid = valid.contiguous()
     q = torch.empty(rows, i, dtype=torch.uint8, device=c1.device)
     s = torch.empty(rows, i // 128, dtype=torch.float32, device=c1.device)
     br = 8

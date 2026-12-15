@@ -121,8 +121,9 @@ def fused_experts_none_to_sm12x_w5a8(
     # valid mask zeroes them (measured: gemm1 zeroes the intra-tile padding rows
     # itself, so the mask is what makes the activation payload depend on real
     # data alone, not on what a CUDA-graph pool happened to hold). Zeroing c1
-    # instead costs a [tpad, 2I] bf16 fill per layer: the two fills together were
-    # 71.8 us at T=1024 on a PRO 6000, the ReMe decode table.
+    # instead costs a [tpad, 2I] bf16 fill per layer: the two fills together are
+    # 70.9 us at T=1024 on a PRO 6000 (135 MiB, uniform routing; the ReMe decode
+    # table has the per-size curve), against 0.27 us for the same empty pairs.
     a_buf, as_buf = act_quant_scatter(hidden, plan.slot_row, tpad, topk)
 
     c1 = torch.empty(tpad, n13, dtype=torch.bfloat16, device=dev)
@@ -166,7 +167,9 @@ def fused_experts_none_to_sm12x_w5a8(
 
     # Sum each slot's row in fixed slot order: accumulating into the token rows
     # with index_add_ instead would make the result depend on atomic arrival
-    # order, so identical inputs would not repeat bit-for-bit. Same order and
-    # fp32 width as the torch gather+sum this replaces, so bit-identical.
+    # order, so identical inputs would not repeat bit-for-bit. The order is this
+    # kernel's own (one thread walking k); torch's sum(1, dtype=float32) uses no
+    # such fixed order, so the two agree on same-scale operands and differ by
+    # ~1 ulp on a few cancelling ones -- see TestCombine.
     out = w5a8_combine(c2, plan.slot_row, topk)
     return StandardCombineInput(hidden_states=out)
