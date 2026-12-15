@@ -452,7 +452,10 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
         Each projection is quantized on its own, which is bit-identical to
         quantizing the fused ``w13`` matrix: a 32-row scale block never straddles
         the gate/up boundary (the intermediate size is a multiple of 32, checked
-        below) and no layout step permutes columns.
+        below) and no layout step permutes columns. That also makes the two source
+        layouts interchangeable -- a stacked ``gate_up_proj`` is split into its
+        halves here, and quantizing those halves apart gives the same bytes as the
+        per-expert ``gate_proj`` / ``up_proj`` matrices holding the same rows.
         """
         from safetensors import safe_open
 
@@ -479,23 +482,34 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
                 f"layers.{layer_id}.(mlp.)experts., so this layer cannot be "
                 "quantized from it."
             )
-        if "gate_up_proj" in keys:
-            raise RuntimeError(
-                f"W5A8 layer {layer_id}: {src!r} stores its experts as stacked "
-                f"{base}gate_up_proj, but the W5A8 requantizer reads one "
-                "gate_proj / up_proj / down_proj matrix per expert; point "
-                "SGLANG_SM12X_BF16_SRC at a per-expert BF16 checkpoint."
-            )
+        # Two BF16 layouts exist: ModelOpt's stacked one, where a projection is one
+        # [E, rows, cols] tensor, and the per-expert one every HF MoE export ships,
+        # where each expert owns a gate_proj / up_proj / down_proj matrix. Reading
+        # only one of them left the arm unable to requantize from the other.
+        stacked = "gate_up_proj" in keys
+        if not stacked:
+            missing = {
+                f"0.{name}.weight" for name in ("gate_proj", "up_proj", "down_proj")
+            } - keys.keys()
+            if missing:
+                raise RuntimeError(
+                    f"W5A8 layer {layer_id}: {src!r} declares neither the stacked "
+                    f"{base}gate_up_proj nor the per-expert {base}"
+                    f"{sorted(missing)[0]}, so this layer cannot be quantized from it."
+                )
         handles: Dict[str, Any] = {}
         shards = contextlib.ExitStack()
 
-        def expert_slice(expert: int, proj: str, rows: int, cols: int) -> Any:
-            suffix = f"{expert}.{proj}.weight"
+        def expert_matrix(expert: int, name: str, rows: int, cols: int) -> torch.Tensor:
+            """One expert's BF16 weight. A stacked source keys the whole projection
+            and the expert is a slice of it; a per-expert source keys only that
+            expert's matrix, so it is read whole."""
+            suffix = name if stacked else f"{expert}.{name}.weight"
             key = keys.get(suffix)
             if key is None:
                 raise RuntimeError(
-                    f"W5A8 layer {layer_id}: {src!r} declares no {base}{suffix}, "
-                    "so this layer cannot be quantized from it."
+                    f"W5A8 layer {layer_id}: {src!r} declares no {base}{suffix}, so "
+                    "this layer cannot be quantized from it."
                 )
             handle = handles.get(weight_map[key])
             if handle is None:
@@ -506,11 +520,21 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
                         device="cpu",
                     )
                 )
-            tensor = handle.get_tensor(key)
+            if stacked:
+                lanes = handle.get_slice(key)
+                stored = lanes.get_shape()[0]  # PySafeSlice has no .shape
+                if expert >= stored:
+                    raise RuntimeError(
+                        f"W5A8 layer {layer_id}: {key} stores {stored} experts, "
+                        f"fewer than the {layer.num_local_experts} this layer has."
+                    )
+                tensor = lanes[expert]
+            else:
+                tensor = handle.get_tensor(key)
             if tuple(tensor.shape) != (rows, cols):
                 raise RuntimeError(
                     f"W5A8 layer {layer_id}: {key} is {tuple(tensor.shape)}, "
-                    f"expected a per-expert {(rows, cols)} matrix."
+                    f"expected {(rows, cols)} for one expert."
                 )
             if tensor.dtype not in FLOAT_SOURCE_DTYPES:
                 raise RuntimeError(
@@ -522,17 +546,25 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
 
         try:
             for e in range(layer.num_local_experts):
-                for half, proj in ((0, "gate_proj"), (1, "up_proj")):
-                    packed, scale = quantize_w5a8(
-                        expert_slice(e, proj, intermediate, self.hidden_size)
+                if stacked:
+                    w13 = expert_matrix(
+                        e, "gate_up_proj", 2 * intermediate, self.hidden_size
                     )
+                    halves = (w13[:intermediate], w13[intermediate:])
+                else:
+                    halves = (
+                        expert_matrix(e, "gate_proj", intermediate, self.hidden_size),
+                        expert_matrix(e, "up_proj", intermediate, self.hidden_size),
+                    )
+                for half, gate_or_up in enumerate(halves):
+                    packed, scale = quantize_w5a8(gate_or_up)
                     # w13 is [gate rows; up rows]; its scale grid is block-indexed.
                     rows = slice(half * intermediate, (half + 1) * intermediate)
                     scale_rows = slice(rows.start // _W5_BLOCK, rows.stop // _W5_BLOCK)
                     layer.w13_weight.data[e, rows] = packed
                     layer.w13_weight_scale_e8.data[e, scale_rows] = scale
                 packed, scale = quantize_w5a8(
-                    expert_slice(e, "down_proj", self.hidden_size, intermediate)
+                    expert_matrix(e, "down_proj", self.hidden_size, intermediate)
                 )
                 layer.w2_weight.data[e] = packed
                 layer.w2_weight_scale_e8.data[e] = scale

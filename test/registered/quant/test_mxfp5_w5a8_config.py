@@ -320,7 +320,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             p = "model.layers.0.mlp.experts."
             gate = tensors[p + "0.gate_proj.weight"]
             up = tensors[p + "0.up_proj.weight"]
-            gate2 = -tensors[p + "1.gate_proj.weight"]
+            gate2 = tensors[p + "1.gate_proj.weight"]
             up2 = tensors[p + "1.up_proj.weight"]
             down = tensors[p + "0.down_proj.weight"]
             down2 = tensors[p + "1.down_proj.weight"]
@@ -673,16 +673,71 @@ class TestMxfp5W5A8Requant(CustomTestCase):
         ):
             self.assertTrue(torch.equal(a, b), f"{name} differs by source spelling")
 
-    def test_requant_names_a_stacked_source_as_the_wrong_layout(self):
-        """The W5A8 requantizer reads one matrix per expert. A stacked source is a
-        layout mismatch, not a missing tensor: naming the absent
-        ``0.gate_proj.weight`` would send a user hunting for a file that exists.
+    def test_requant_reads_a_stacked_bf16_source(self):
+        """ModelOpt exports stack every expert into one tensor per projection, so
+        the arm must split the stacked ``gate_up_proj`` at the intermediate
+        boundary -- exactly where the 32-row scale blocks already end -- and reach
+        the same bytes as the per-expert layout.
 
-        Red before the fix: the stacked keys passed the "declares no expert
-        tensors" check and the failure blamed a per-expert suffix."""
+        Red before stacked support: the arm refused the stacked layout outright."""
+        filled = {}
+        for spelling in ("mlp", "stacked"):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.src = tmp
+                self._write_bf16_ckpt(tmp, spelling)
+                method, layer = self._method(), self._layer()
+                self._create(method, layer)
+                with (
+                    envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                    envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                ):
+                    method.process_weights_after_loading(layer)
+                filled[spelling] = [
+                    getattr(layer, name).data.clone()
+                    for name in (
+                        "w13_weight",
+                        "w13_weight_scale_e8",
+                        "w2_weight",
+                        "w2_weight_scale_e8",
+                    )
+                ]
+        for a, b, name in zip(
+            filled["mlp"], filled["stacked"], ("w13", "w13_scale", "w2", "w2_scale")
+        ):
+            self.assertTrue(torch.equal(a, b), f"{name} differs by source layout")
+
+        """A stacked source shorter than the layer must be named, not raised as a
+        bare IndexError out of the slice."""
+        import json
+        import os
+
+        from safetensors.torch import save_file
+
+        p = "model.layers.0.mlp.experts."
         with tempfile.TemporaryDirectory() as tmp:
             self.src = tmp
-            self._write_bf16_ckpt(tmp, spelling="stacked")
+            save_file(
+                {
+                    p + "gate_up_proj": torch.zeros(
+                        1, 2 * self.INTERMEDIATE, self.HIDDEN, dtype=torch.bfloat16
+                    ),
+                    p + "down_proj": torch.zeros(
+                        1, self.HIDDEN, self.INTERMEDIATE, dtype=torch.bfloat16
+                    ),
+                },
+                os.path.join(tmp, "model.safetensors"),
+            )
+            with open(os.path.join(tmp, "model.safetensors.index.json"), "w") as fh:
+                json.dump(
+                    {
+                        "metadata": {"total_size": 0},
+                        "weight_map": {
+                            p + "gate_up_proj": "model.safetensors",
+                            p + "down_proj": "model.safetensors",
+                        },
+                    },
+                    fh,
+                )
             method, layer = self._method(), self._layer()
             self._create(method, layer)
             with (
@@ -691,8 +746,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             ):
                 with self.assertRaises(RuntimeError) as ctx:
                     method.process_weights_after_loading(layer)
-        self.assertIn("stacked", str(ctx.exception))
-        self.assertIn("per-expert", str(ctx.exception))
+        self.assertIn("stores 1 experts", str(ctx.exception))
 
     def test_requant_refuses_an_already_quantized_source(self):
         """is_floating_point() is True for float8_e4m3fn, so requantizing from an
