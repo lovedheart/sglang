@@ -85,6 +85,39 @@ def _packed_cols(k: int, what: str) -> int:
     return packed
 
 
+# A BF16 source names one MoE layer's experts either under the MLP
+# (`layers.<id>.mlp.experts.`, HF/ModelOpt's spelling) or bare
+# (`layers.<id>.experts.`). Which spelling the *served* module tree uses says
+# nothing about the source, which a different tool produced, so both are probed.
+# A source weight must still be a plain float matrix; is_floating_point() alone
+# would accept float8_e4m3fn, i.e. an already-quantized checkpoint.
+_FLOAT_SOURCE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+
+_SOURCE_EXPERT_BASES = ("layers.{id}.mlp.experts.", "layers.{id}.experts.")
+
+
+def source_expert_keys(weight_map: Dict[str, Any], layer_id: int):
+    """``({suffix: key}, base)`` for one layer's expert tensors in a safetensors
+    ``weight_map``, ``suffix`` being what follows ``base``. Draft (``mtp.layers``
+    with the same id) tensors are skipped: they hold a different tensor. Built in
+    one pass so that requantizing a layer does not scan the whole index per
+    expert -- a 61-layer model pays that once per layer instead of 3x per layer."""
+    for base in (b.format(id=layer_id) for b in _SOURCE_EXPERT_BASES):
+        found: Dict[str, str] = {}
+        for key in weight_map:
+            if _DRAFT_MOE_PREFIX_RE.search(key):
+                continue
+            at = key.find(base)
+            if (at == 0 or (at > 0 and key[at - 1] == ".")) and at + len(base) < len(
+                key
+            ):
+                found.setdefault(key[at + len(base) :], key)
+        if found:
+            return found, base
+    return {}, ""
+
+
 # `layers.<id>.mlp.experts` for most exports, `layers.<id>.experts` for bare-name
 # ones; a prefix whose id cannot be read is invisible to the arm. Kept identical
 # to modelopt_quant's _MXFP6_MOE_LAYER_RE so the two arms agree.
@@ -439,26 +472,23 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
             )
         with open(index_path) as fh:
             weight_map = json.load(fh)["weight_map"]
-        base = f"layers.{layer_id}.mlp.experts."
+        keys, base = source_expert_keys(weight_map, layer_id)
+        if not keys:
+            raise RuntimeError(
+                f"W5A8 layer {layer_id}: {src!r} declares no expert tensors under "
+                f"layers.{layer_id}.(mlp.)experts., so this layer cannot be "
+                "quantized from it."
+            )
         handles: Dict[str, Any] = {}
         shards = contextlib.ExitStack()
 
         def expert_slice(expert: int, proj: str, rows: int, cols: int) -> Any:
-            suffix = f"{base}{expert}.{proj}.weight"
-            # A suffix match alone also matches a draft model's
-            # mtp.layers.<same id>, which quantizes a different tensor.
-            key = next(
-                (
-                    k
-                    for k in weight_map
-                    if k.endswith(suffix) and not _DRAFT_MOE_PREFIX_RE.search(k)
-                ),
-                None,
-            )
+            suffix = f"{expert}.{proj}.weight"
+            key = keys.get(suffix)
             if key is None:
                 raise RuntimeError(
-                    f"W5A8 layer {layer_id}: {src!r} declares no "
-                    f"{suffix}, so this layer cannot be quantized from it."
+                    f"W5A8 layer {layer_id}: {src!r} declares no {base}{suffix}, "
+                    "so this layer cannot be quantized from it."
                 )
             handle = handles.get(weight_map[key])
             if handle is None:
@@ -475,9 +505,11 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
                     f"W5A8 layer {layer_id}: {key} is {tuple(tensor.shape)}, "
                     f"expected a per-expert {(rows, cols)} matrix."
                 )
-            if not tensor.is_floating_point():
+            if tensor.dtype not in _FLOAT_SOURCE_DTYPES:
                 raise RuntimeError(
-                    f"W5A8 layer {layer_id}: {key} is not a float tensor."
+                    f"W5A8 layer {layer_id}: {key} is {tensor.dtype}, not one of "
+                    f"{[str(d) for d in _FLOAT_SOURCE_DTYPES]}; requantizing an "
+                    "already-quantized source would stack its error on top."
                 )
             return tensor
 

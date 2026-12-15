@@ -91,6 +91,10 @@ def _create_layer(method, *, offloader=None):
     layer.moe_runner_config = MoeRunnerConfig(is_gated=True)
     layer.num_local_experts = NUM_EXPERTS
     layer.num_experts = NUM_EXPERTS
+    # FusedMoE sets the parallel widths at construction; the requantizing arms
+    # read them to refuse a sharded layout.
+    layer.moe_ep_size = 1
+    layer.moe_tp_size = 1
     with mock.patch.object(
         modelopt_quant,
         "get_offloader",
@@ -167,6 +171,42 @@ class _MarkedSrcFile(_FakeSrcFile):
                 return torch.full(shape, marker, dtype=torch.bfloat16)
 
         return _Slice()
+
+
+class _LayoutSrcFile:
+    """safe_open stand-in for a BF16 source whose expert tensors the test owns,
+    keyed by the index tail after ``mlp.experts.``. Serves both the stacked
+    (get_slice + expert index) and the per-expert (get_tensor) read styles."""
+
+    def __init__(self, tensors):
+        self.tensors = tensors
+        self.read: list[str] = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get_tensor(self, key):
+        self.read.append(key)
+        # Works for both expert-name spellings a source may use.
+        return self.tensors[key.split(".experts.")[1]]
+
+    def get_slice(self, key):
+        tensor = self.get_tensor(key)
+
+        class _Slice:
+            def __getitem__(_self, e):
+                return tensor[e]
+
+        return _Slice()
+
+
+def _identity_quantize(w):
+    """quantize_mxfp6 stand-in that keeps the rows, so a test can read the
+    expert and gate/up order back out of the assembled payload."""
+    return [w.to(torch.float32)], torch.zeros(w.shape[0], w.shape[1] // 32)
 
 
 class TestSm12xMxfp6PayloadSkip(CustomTestCase):
@@ -337,6 +377,224 @@ class TestSm12xMxfp6PayloadSkip(CustomTestCase):
             seen = self._env_attach(src, index, _MarkedSrcFile())
         self.assertEqual(len(seen), 2 * NUM_EXPERTS)
         self.assertEqual(set(seen), {0.0}, "the attach read a draft subtree tensor")
+
+    def _attach_from(self, tensors, index, **layer_attrs):
+        """Run the env arm against a source whose expert tensors are ``tensors``,
+        on a layer whose ``layer_attrs`` override the fixture's."""
+        method = _make_method(mxfp6_env_layer_id=ENV_LAYER_ID)
+        layer = _create_layer(method)
+        for name, value in layer_attrs.items():
+            if name == "is_gated":
+                layer.moe_runner_config.is_gated = value
+            else:
+                setattr(layer, name, value)
+        src_file = _LayoutSrcFile(tensors)
+        with tempfile.TemporaryDirectory() as src:
+            with open(f"{src}/model.safetensors.index.json", "w") as fh:
+                json.dump({"weight_map": {k: "s.safetensors" for k in index}}, fh)
+            with (
+                envs.SGLANG_SM12X_BF16_SRC.override(src),
+                mock.patch("safetensors.safe_open", return_value=src_file),
+                mock.patch.object(
+                    sm12x_mxfp6_moe, "quantize_mxfp6", side_effect=_identity_quantize
+                ),
+            ):
+                self.assertTrue(method._maybe_attach_sm12x_mxfp6(layer))
+        return layer, src_file
+
+    def test_env_attach_reads_a_per_expert_bf16_source(self):
+        """A per-expert export (each expert owning gate_proj/up_proj/down_proj) is
+        the layout HF MoE checkpoints ship; the arm must requantize from it, in
+        the [gate rows; up rows] order the w13 kernel expects.
+
+        Red before the fix: the arm asked for a stacked gate_up_proj tensor, found
+        none, and raised for every layer of such a checkpoint.
+        """
+        tensors, index = {}, {}
+        base = f"model.layers.{ENV_LAYER_ID}.mlp.experts."
+        for e in range(NUM_EXPERTS):
+            for name, shape, value in (
+                ("gate_proj", (INTERMEDIATE, HIDDEN), 1.0),
+                ("up_proj", (INTERMEDIATE, HIDDEN), 2.0),
+                ("down_proj", (HIDDEN, INTERMEDIATE), 3.0),
+            ):
+                key = f"{base}{e}.{name}.weight"
+                index[key] = "s.safetensors"
+                tensors[f"{e}.{name}.weight"] = torch.full(
+                    shape, value + e / 10, dtype=torch.bfloat16
+                )
+        layer, src_file = self._attach_from(tensors, index)
+        self.assertEqual(len(src_file.read), 3 * NUM_EXPERTS)
+        w13 = layer.mxfp6_w13[0][0]
+        for e in range(NUM_EXPERTS):
+            rows = e * 2 * INTERMEDIATE
+            for half, value in enumerate((1.0, 2.0)):
+                self.assertEqual(
+                    w13[
+                        rows + half * INTERMEDIATE : rows + (half + 1) * INTERMEDIATE
+                    ].tolist(),
+                    torch.full(
+                        (INTERMEDIATE, HIDDEN),
+                        value + e / 10,
+                        dtype=torch.bfloat16,
+                    ).tolist(),
+                    f"the {'gate' if half == 0 else 'up'} rows are not w13 half "
+                    f"{half} of this expert",
+                )
+
+    def test_stacked_and_per_expert_sources_give_the_same_payload(self):
+        """The two BF16 layouts hold the same weights, so they must requantize to
+        byte-identical planes: the only difference is whether gate and up arrive
+        pre-concatenated or get stacked here."""
+        base = f"model.layers.{ENV_LAYER_ID}.mlp.experts."
+        gate = torch.stack(
+            [
+                torch.full((INTERMEDIATE, HIDDEN), 1.0 + e / 10, dtype=torch.bfloat16)
+                for e in range(NUM_EXPERTS)
+            ]
+        )
+        up = torch.stack(
+            [
+                torch.full((INTERMEDIATE, HIDDEN), 2.0 + e / 10, dtype=torch.bfloat16)
+                for e in range(NUM_EXPERTS)
+            ]
+        )
+        down = torch.stack(
+            [
+                torch.full((HIDDEN, INTERMEDIATE), 3.0 + e / 10, dtype=torch.bfloat16)
+                for e in range(NUM_EXPERTS)
+            ]
+        )
+        stacked_tensors = {
+            "gate_up_proj": torch.cat([gate, up], 1).view(
+                NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN
+            ),
+            "down_proj": down,
+        }
+        stacked_layer, _ = self._attach_from(
+            stacked_tensors,
+            {f"{base}{k}": "s.safetensors" for k in stacked_tensors},
+        )
+        per_expert_tensors = {
+            f"{e}.{name}.weight": w[e]
+            for e in range(NUM_EXPERTS)
+            for name, w in (
+                ("gate_proj", gate),
+                ("up_proj", up),
+                ("down_proj", down),
+            )
+        }
+        per_expert_layer, _ = self._attach_from(
+            per_expert_tensors,
+            {f"{base}{k}": "s.safetensors" for k in per_expert_tensors},
+        )
+        for a, b, what in (
+            (stacked_layer.mxfp6_w13, per_expert_layer.mxfp6_w13, "w13"),
+            (stacked_layer.mxfp6_w2, per_expert_layer.mxfp6_w2, "w2"),
+        ):
+            self.assertTrue(
+                torch.equal(a[0][0], b[0][0]), f"{what} planes differ by source layout"
+            )
+            self.assertTrue(
+                torch.equal(a[1], b[1]), f"{what} scales differ by source layout"
+            )
+
+    def test_env_arm_rejects_a_sharded_layer(self):
+        """The env arm reads the source by *local* expert id, so under ep/tp every
+        rank but one requantizes the wrong experts while every shape check still
+        passes. Refuse that, as the W5A8 arm does."""
+        base = f"model.layers.{ENV_LAYER_ID}.mlp.experts."
+        tensors = {
+            "gate_up_proj": torch.zeros(NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN),
+            "down_proj": torch.zeros(NUM_EXPERTS, HIDDEN, INTERMEDIATE),
+        }
+        with tempfile.TemporaryDirectory() as src:
+            with self.assertRaises(NotImplementedError) as ctx:
+                self._attach_from(
+                    tensors,
+                    {f"{base}{k}": "s.safetensors" for k in tensors},
+                    moe_ep_size=2,
+                )
+        self.assertIn("ep=2", str(ctx.exception))
+
+    def test_env_arm_reads_a_bare_name_bf16_source(self):
+        """The served module path and the BF16 source are written by different
+        tools, so a bare `layers.<id>.experts.` source must read even though the
+        stacked spelling is the common one.
+
+        Red before the fix: only `layers.<id>.mlp.experts.` was probed, so a
+        bare-name source was named as a layer and then failed to load."""
+        base = f"model.layers.{ENV_LAYER_ID}.experts."
+        tensors, index = {}, {}
+        for e in range(NUM_EXPERTS):
+            for name, shape, value in (
+                ("gate_proj", (INTERMEDIATE, HIDDEN), 1.0),
+                ("up_proj", (INTERMEDIATE, HIDDEN), 2.0),
+                ("down_proj", (HIDDEN, INTERMEDIATE), 3.0),
+            ):
+                tensors[f"{e}.{name}.weight"] = torch.full(
+                    shape, value + e / 10, dtype=torch.bfloat16
+                )
+                index[f"{base}{e}.{name}.weight"] = "s.safetensors"
+        layer, src_file = self._attach_from(tensors, index)
+        self.assertEqual(len(src_file.read), 3 * NUM_EXPERTS)
+        self.assertEqual(layer.mxfp6_w13[0][0].shape[0], NUM_EXPERTS * 2 * INTERMEDIATE)
+
+    def test_env_arm_rejects_an_already_quantized_source(self):
+        """float8_e4m3fn.is_floating_point() is True, so only a dtype whitelist
+        keeps a mis-pointed FP8 checkpoint from being requantized on top of its own
+        quantization error."""
+        base = f"model.layers.{ENV_LAYER_ID}.mlp.experts."
+        tensors = {
+            "gate_up_proj": torch.zeros(NUM_EXPERTS, 2 * INTERMEDIATE, HIDDEN).to(
+                torch.float8_e4m3fn
+            ),
+            "down_proj": torch.zeros(NUM_EXPERTS, HIDDEN, INTERMEDIATE).to(
+                torch.float8_e4m3fn
+            ),
+        }
+        with tempfile.TemporaryDirectory() as src:
+            with self.assertRaises(RuntimeError) as ctx:
+                self._attach_from(
+                    tensors, {f"{base}{k}": "s.safetensors" for k in tensors}
+                )
+        self.assertIn("float8", str(ctx.exception))
+
+    def test_env_arm_rejects_a_non_gated_layer_with_a_per_expert_source(self):
+        """Splitting w13 into gate_proj / up_proj means nothing for a non-gated
+        MLP, so say that instead of reading it as two halves."""
+        base = f"model.layers.{ENV_LAYER_ID}.mlp.experts."
+        tensors = {
+            f"{e}.{name}.weight": torch.zeros(
+                INTERMEDIATE if name != "down_proj" else HIDDEN,
+                HIDDEN if name != "down_proj" else INTERMEDIATE,
+                dtype=torch.bfloat16,
+            )
+            for e in range(NUM_EXPERTS)
+            for name in ("gate_proj", "up_proj", "down_proj")
+        }
+        with tempfile.TemporaryDirectory() as src:
+            with self.assertRaises(RuntimeError) as ctx:
+                self._attach_from(
+                    tensors,
+                    {f"{base}{k}": "s.safetensors" for k in tensors},
+                    is_gated=False,
+                )
+        self.assertIn("not gated", str(ctx.exception))
+
+    def test_env_attach_names_the_layout_it_expected(self):
+        """Expert tensors exist but in neither readable projection layout, so the
+        error must name both spellings it looked for, not just one."""
+        base = f"model.layers.{ENV_LAYER_ID}.mlp.experts."
+        with tempfile.TemporaryDirectory() as src:
+            with self.assertRaises(RuntimeError) as ctx:
+                self._attach_from(
+                    {"0.down_proj.weight": torch.zeros(HIDDEN, INTERMEDIATE)},
+                    {f"{base}0.down_proj.weight": "s.safetensors"},
+                )
+        msg = str(ctx.exception)
+        self.assertIn("gate_up_proj", msg)
+        self.assertIn("gate_proj", msg)
 
     def test_env_attach_reports_a_missing_source_key(self):
         """Only the draft's tensors exist: name the missing key instead of

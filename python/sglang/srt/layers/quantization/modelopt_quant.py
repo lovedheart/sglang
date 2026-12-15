@@ -3442,49 +3442,137 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "pointing at the original BF16 checkpoint; requantizing from "
                 "the served NVFP4 weights would stack its error on top."
             )
+        if layer.moe_ep_size != 1 or layer.moe_tp_size != 1:
+            raise NotImplementedError(
+                "the SGLANG_SM12X_MXFP6_LAYERS arm reads the BF16 source by local "
+                "expert id, so expert or tensor parallelism would silently "
+                f"requantize the wrong experts (got ep={layer.moe_ep_size}, "
+                f"tp={layer.moe_tp_size}); the checkpoint-baked MXFP6 arm supports "
+                "them."
+            )
+        import contextlib
         import json
         import os
 
         from safetensors import safe_open
 
         from sglang.kernels.ops.moe.sm12x_mxfp6_moe import quantize_mxfp6
+        from sglang.srt.layers.quantization import mxfp5_w5a8
 
         with open(os.path.join(src, "model.safetensors.index.json")) as fh:
             index = json.load(fh)["weight_map"]
-
-        def _quant(suffix: str, rows: int, cols: int):
-            key = _expert_weight_key(index, env_id, suffix)
-            if key is None:
-                raise RuntimeError(
-                    f"MXFP6 layer {env_id}: {src!r} declares no "
-                    f"layers.{env_id}.mlp.experts.{suffix}, so this layer cannot "
-                    "be quantized from it."
-                )
-            planes: list[list[torch.Tensor]] = []
-            scales: list[torch.Tensor] = []
-            path = index[key]
-            with safe_open(
-                path if os.path.isabs(path) else os.path.join(src, path),
-                framework="pt",
-                device="cuda",
-            ) as f:
-                for e in range(self._mxfp6_packed_shape(layer, 0)[0]):
-                    w = f.get_slice(key)[e].to(torch.float32)
-                    assert w.shape == (rows, cols)
-                    p, s = quantize_mxfp6(w)
-                    planes.append(p)
-                    scales.append(s)
-            return (
-                [torch.cat(p, 0) for p in zip(*planes)],
-                torch.cat(scales, 0),
-            )
 
         # The NVFP4 payload was never loaded for this layer (create_weights
         # skipped it); the packed shapes come from the witness saved there.
         w13_shape = self._mxfp6_packed_shape(layer, 0)
         w2_shape = self._mxfp6_packed_shape(layer, 1)
-        layer.mxfp6_w13 = _quant("gate_up_proj", w13_shape[1], w13_shape[2] * 2)
-        layer.mxfp6_w2 = _quant("down_proj", w2_shape[1], w2_shape[2] * 2)
+        num_experts = w13_shape[0]
+
+        keys, base = mxfp5_w5a8.source_expert_keys(index, env_id)
+        if not keys:
+            raise RuntimeError(
+                f"MXFP6 layer {env_id}: {src!r} declares no expert tensors under "
+                f"layers.{env_id}.(mlp.)experts., so this layer cannot be "
+                "quantized from it."
+            )
+        # Two BF16 layouts exist: ModelOpt's stacked one, where a projection is one
+        # [E, rows, cols] tensor, and the per-expert one every HF MoE export ships,
+        # where each expert owns a gate_proj / up_proj / down_proj matrix. Only the
+        # stacked one was read, so the arm could not requantize from the other.
+        stacked = "gate_up_proj" in keys
+        if not stacked:
+            missing = {
+                f"0.{name}.weight" for name in ("gate_proj", "up_proj", "down_proj")
+            } - keys.keys()
+            if missing:
+                raise RuntimeError(
+                    f"MXFP6 layer {env_id}: {src!r} declares neither the stacked "
+                    f"{base}gate_up_proj nor the per-expert {base}"
+                    f"{sorted(missing)[0]}, so this layer cannot be quantized "
+                    "from it."
+                )
+            if not layer.moe_runner_config.is_gated:
+                raise RuntimeError(
+                    f"MXFP6 layer {env_id}: the per-expert source splits w13 into "
+                    "gate_proj and up_proj, but this layer is not gated, so w13 "
+                    f"({w13_shape[1]} rows) has no halves to stack."
+                )
+
+        shards = contextlib.ExitStack()
+        handles: Dict[str, Any] = {}
+
+        def _expert_matrix(expert: int, name: str, rows: int, cols: int):
+            """One expert's BF16 weight as fp32. A stacked source keys the whole
+            projection and the expert is a slice of it; a per-expert source keys
+            only that expert's matrix, so it is read whole."""
+            suffix = name if stacked else f"{expert}.{name}.weight"
+            key = keys.get(suffix)
+            if key is None:
+                raise RuntimeError(
+                    f"MXFP6 layer {env_id}: {src!r} declares no {base}{suffix}, so "
+                    "this layer cannot be quantized from it."
+                )
+            path = index[key]
+            path = path if os.path.isabs(path) else os.path.join(src, path)
+            handle = handles.get(path)
+            if handle is None:
+                handle = handles[path] = shards.enter_context(
+                    safe_open(path, framework="pt", device="cuda")
+                )
+            w = handle.get_slice(key)[expert] if stacked else handle.get_tensor(key)
+            if w.dtype not in mxfp5_w5a8._FLOAT_SOURCE_DTYPES:
+                raise RuntimeError(
+                    f"MXFP6 layer {env_id}: {key} is {w.dtype}, not one of "
+                    f"{[str(d) for d in mxfp5_w5a8._FLOAT_SOURCE_DTYPES]}; "
+                    "requantizing an already-quantized source would stack its "
+                    "error on top."
+                )
+            if tuple(w.shape) != (rows, cols):
+                raise RuntimeError(
+                    f"MXFP6 layer {env_id}: {key} is {tuple(w.shape)}, expected "
+                    f"{(rows, cols)} for {base}{suffix}."
+                )
+            return w.to(torch.float32)
+
+        def _quant(names: Tuple[str, ...], rows: int, cols: int):
+            """MXFP6 planes + scales for one projection, quantized per expert. A
+            per-expert w13 arrives as two halves; its scale blocks are 1x32, so no
+            block straddles the gate/up boundary and stacking the halves' rows
+            matches quantizing the concatenated matrix."""
+            planes: list[list[torch.Tensor]] = []
+            scales: list[torch.Tensor] = []
+            for e in range(num_experts):
+                parts = [
+                    quantize_mxfp6(_expert_matrix(e, name, rows, cols))
+                    for name in names
+                ]
+                if len(parts) == 1:
+                    planes.append(parts[0][0])
+                    scales.append(parts[0][1])
+                else:
+                    planes.append(
+                        [
+                            torch.cat([part[0][i] for part in parts], 0)
+                            for i in range(len(parts[0][0]))
+                        ]
+                    )
+                    scales.append(torch.cat([part[1] for part in parts], 0))
+            return (
+                [torch.cat(p, 0) for p in zip(*planes)],
+                torch.cat(scales, 0),
+            )
+
+        try:
+            layer.mxfp6_w13 = _quant(
+                ("gate_up_proj",)
+                if stacked
+                else ("gate_proj", "up_proj"),  # each half of w13
+                w13_shape[1] if stacked else w13_shape[1] // 2,
+                w13_shape[2] * 2,
+            )
+            layer.mxfp6_w2 = _quant(("down_proj",), w2_shape[1], w2_shape[2] * 2)
+        finally:
+            shards.close()
         nbytes = sum(
             p.numel()
             for p in (
@@ -4013,6 +4101,16 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                     "SM120/SM121 (Blackwell GeForce / RTX PRO) GPUs."
                 )
             import sglang.srt.layers.moe.moe_runner.sm12x_nvfp4_bf16  # noqa: F401 – triggers @register_fused_func
+
+            if self.mxfp6_env_layer_id is not None and (
+                moe_runner_config.num_fused_shared_experts
+            ):
+                raise NotImplementedError(
+                    "The SGLANG_SM12X_MXFP6_LAYERS arm of layer "
+                    f"{self.mxfp6_env_layer_id} requantizes the routed experts "
+                    "only, so a shared expert fused into this layer has no MXFP6 "
+                    "weights; serve with --disable-shared-experts-fusion."
+                )
 
         if moe_runner_backend.is_flashinfer_cutlass():
             import sglang.srt.layers.moe.moe_runner.flashinfer_cutlass  # noqa: F401

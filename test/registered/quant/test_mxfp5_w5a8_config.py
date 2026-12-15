@@ -279,8 +279,9 @@ class TestMxfp5W5A8Requant(CustomTestCase):
     def setUp(self):
         self.src = None
 
-    def _write_bf16_ckpt(self, dirpath):
-        """A per-expert BF16 checkpoint: experts.{e}.{gate,up,down}_proj.weight."""
+    def _write_bf16_ckpt(self, dirpath, spelling="mlp"):
+        """A per-expert BF16 checkpoint: experts.{e}.{gate,up,down}_proj.weight.
+        ``spelling="bare"`` drops the ``.mlp``, as a bare-name export writes."""
         import json
         import os
 
@@ -310,6 +311,10 @@ class TestMxfp5W5A8Requant(CustomTestCase):
         tensors["model.layers.0.mlp.experts.1.down_proj.weight"] = torch.zeros(
             self.HIDDEN, self.INTERMEDIATE, dtype=torch.bfloat16
         )
+        if spelling == "bare":
+            tensors = {
+                k.replace(".mlp.experts.", ".experts."): v for k, v in tensors.items()
+            }
         save_file(tensors, os.path.join(dirpath, "model.safetensors"))
         with open(os.path.join(dirpath, "model.safetensors.index.json"), "w") as fh:
             json.dump(
@@ -620,6 +625,64 @@ class TestMxfp5W5A8Requant(CustomTestCase):
 
     def forbidden_loader(self, *args, **kwargs):
         raise AssertionError("the requant path must not read the checkpoint")
+
+    def test_requant_reads_a_bare_name_bf16_source(self):
+        """The source is written by another tool than the served checkpoint, so the
+        bare `layers.<id>.experts.` spelling must requantize to the same bytes.
+
+        Red before the fix: only the `.mlp.experts.` base was probed, so a
+        bare-name source was reported as declaring no expert tensors."""
+        filled = {}
+        for spelling in ("mlp", "bare"):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.src = tmp
+                self._write_bf16_ckpt(tmp, spelling)
+                method, layer = self._method(), self._layer()
+                self._create(method, layer)
+                with (
+                    envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                    envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                ):
+                    method.process_weights_after_loading(layer)
+                filled[spelling] = [
+                    getattr(layer, name).data.clone()
+                    for name in (
+                        "w13_weight",
+                        "w13_weight_scale_e8",
+                        "w2_weight",
+                        "w2_weight_scale_e8",
+                    )
+                ]
+        for a, b, name in zip(
+            filled["mlp"], filled["bare"], ("w13", "w13_scale", "w2", "w2_scale")
+        ):
+            self.assertTrue(torch.equal(a, b), f"{name} differs by source spelling")
+
+    def test_requant_refuses_an_already_quantized_source(self):
+        """is_floating_point() is True for float8_e4m3fn, so requantizing from an
+        FP8 checkpoint would stack its error on top; the dtype whitelist stops it."""
+        import os as _os
+
+        import safetensors.torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.src = tmp
+            tensors = self._write_bf16_ckpt(tmp)
+            for k, v in list(tensors.items()):
+                tensors[k] = v.to(torch.float8_e4m3fn)
+            _os.remove(_os.path.join(tmp, "model.safetensors"))
+            safetensors.torch.save_file(
+                tensors, _os.path.join(tmp, "model.safetensors")
+            )
+            method, layer = self._method(), self._layer()
+            self._create(method, layer)
+            with (
+                envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                self.assertRaises(RuntimeError) as ctx,
+            ):
+                method.process_weights_after_loading(layer)
+        self.assertIn("float8", str(ctx.exception))
 
     def test_requant_fills_the_packed_contract(self):
         with tempfile.TemporaryDirectory() as tmp:

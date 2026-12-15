@@ -116,6 +116,24 @@ def test_act_quant_mxfp8_bitexact():
 E, T, TOPK, H, I = 8, 8, 2, 512, 128
 
 
+def test_quantize_mxfp6_rows_are_independent():
+    """Scales are per (row, 32-column) block and planes are per row, so quantizing
+    two matrices apart and stacking their rows equals quantizing the concatenation.
+    The MXFP6 arm's per-expert BF16 path relies on this to build w13 from the
+    gate_proj and up_proj halves, which a stacked source hands over pre-joined."""
+    gen = torch.Generator().manual_seed(3)
+    gate = torch.randn(128, 256, generator=gen)
+    up = torch.randn(128, 256, generator=gen)
+    joined_planes, joined_sf = quantize_mxfp6(torch.cat([gate, up], 0))
+    (gate_planes, gate_sf), (up_planes, up_sf) = (
+        quantize_mxfp6(gate),
+        quantize_mxfp6(up),
+    )
+    for joined, lo, hi in zip(joined_planes, gate_planes, up_planes):
+        assert torch.equal(joined, torch.cat([lo, hi], 0))
+    assert torch.equal(joined_sf, torch.cat([gate_sf, up_sf], 0))
+
+
 def _make_weights(seed):
     g = torch.Generator(device=DEV).manual_seed(seed)
     w13_src = torch.randn(E * 2 * I, H, generator=g, device=DEV)
