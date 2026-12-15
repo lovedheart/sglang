@@ -315,6 +315,21 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             tensors = {
                 k.replace(".mlp.experts.", ".experts."): v for k, v in tensors.items()
             }
+        if spelling == "stacked":
+            # ModelOpt's own layout: one tensor holding every expert per projection.
+            p = "model.layers.0.mlp.experts."
+            gate = tensors[p + "0.gate_proj.weight"]
+            up = tensors[p + "0.up_proj.weight"]
+            gate2 = -tensors[p + "1.gate_proj.weight"]
+            up2 = tensors[p + "1.up_proj.weight"]
+            down = tensors[p + "0.down_proj.weight"]
+            down2 = tensors[p + "1.down_proj.weight"]
+            tensors = {
+                p + "gate_up_proj": torch.stack(
+                    [torch.cat([gate, up], 0), torch.cat([gate2, up2], 0)]
+                ),
+                p + "down_proj": torch.stack([down, down2]),
+            }
         save_file(tensors, os.path.join(dirpath, "model.safetensors"))
         with open(os.path.join(dirpath, "model.safetensors.index.json"), "w") as fh:
             json.dump(
@@ -657,6 +672,27 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             filled["mlp"], filled["bare"], ("w13", "w13_scale", "w2", "w2_scale")
         ):
             self.assertTrue(torch.equal(a, b), f"{name} differs by source spelling")
+
+    def test_requant_names_a_stacked_source_as_the_wrong_layout(self):
+        """The W5A8 requantizer reads one matrix per expert. A stacked source is a
+        layout mismatch, not a missing tensor: naming the absent
+        ``0.gate_proj.weight`` would send a user hunting for a file that exists.
+
+        Red before the fix: the stacked keys passed the "declares no expert
+        tensors" check and the failure blamed a per-expert suffix."""
+        with tempfile.TemporaryDirectory() as tmp:
+            self.src = tmp
+            self._write_bf16_ckpt(tmp, spelling="stacked")
+            method, layer = self._method(), self._layer()
+            self._create(method, layer)
+            with (
+                envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    method.process_weights_after_loading(layer)
+        self.assertIn("stacked", str(ctx.exception))
+        self.assertIn("per-expert", str(ctx.exception))
 
     def test_requant_refuses_an_already_quantized_source(self):
         """is_floating_point() is True for float8_e4m3fn, so requantizing from an

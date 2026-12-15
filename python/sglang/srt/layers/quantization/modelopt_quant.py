@@ -3447,8 +3447,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 "the SGLANG_SM12X_MXFP6_LAYERS arm reads the BF16 source by local "
                 "expert id, so expert or tensor parallelism would silently "
                 f"requantize the wrong experts (got ep={layer.moe_ep_size}, "
-                f"tp={layer.moe_tp_size}); the checkpoint-baked MXFP6 arm supports "
-                "them."
+                f"tp={layer.moe_tp_size}); no MXFP6 arm supports them, baked "
+                "sidecars included."
             )
         import contextlib
         import json
@@ -3519,11 +3519,21 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 handle = handles[path] = shards.enter_context(
                     safe_open(path, framework="pt", device="cuda")
                 )
-            w = handle.get_slice(key)[expert] if stacked else handle.get_tensor(key)
-            if w.dtype not in mxfp5_w5a8._FLOAT_SOURCE_DTYPES:
+            if stacked:
+                lanes = handle.get_slice(key)
+                stored = lanes.get_shape()[0]  # PySafeSlice has no .shape
+                if expert >= stored:
+                    raise RuntimeError(
+                        f"MXFP6 layer {env_id}: {key} stores {stored} experts, "
+                        f"fewer than the {num_experts} this layer has."
+                    )
+                w = lanes[expert]
+            else:
+                w = handle.get_tensor(key)
+            if w.dtype not in mxfp5_w5a8.FLOAT_SOURCE_DTYPES:
                 raise RuntimeError(
                     f"MXFP6 layer {env_id}: {key} is {w.dtype}, not one of "
-                    f"{[str(d) for d in mxfp5_w5a8._FLOAT_SOURCE_DTYPES]}; "
+                    f"{[str(d) for d in mxfp5_w5a8.FLOAT_SOURCE_DTYPES]}; "
                     "requantizing an already-quantized source would stack its "
                     "error on top."
                 )

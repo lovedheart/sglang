@@ -148,6 +148,9 @@ class _FakeSrcFile:
         )
 
         class _Slice:
+            def get_shape(_self):
+                return list(shape)
+
             def __getitem__(_self, e):
                 return torch.zeros(shape, dtype=torch.bfloat16)
 
@@ -167,6 +170,9 @@ class _MarkedSrcFile(_FakeSrcFile):
         marker = 1.0 if "mtp." in key else 0.0
 
         class _Slice:
+            def get_shape(_self):
+                return list(shape)
+
             def __getitem__(_self, e):
                 return torch.full(shape, marker, dtype=torch.bfloat16)
 
@@ -194,25 +200,99 @@ class _LayoutSrcFile:
         return self.tensors[key.split(".experts.")[1]]
 
     def get_slice(self, key):
-        tensor = self.get_tensor(key)
+        return _AsSlice(self.get_tensor(key))
 
-        class _Slice:
-            def __getitem__(_self, e):
-                return tensor[e]
 
-        return _Slice()
+class _AsSlice:
+    """A tensor wearing the PySafeSlice interface the arm actually uses:
+    ``get_shape()`` and integer indexing, and deliberately no ``.shape``."""
+
+    def __init__(self, tensor):
+        self._tensor = tensor
+
+    def get_shape(self):
+        return list(self._tensor.shape)
+
+    def __getitem__(self, e):
+        return self._tensor[e]
 
 
 def _identity_quantize(w):
     """quantize_mxfp6 stand-in that keeps the rows, so a test can read the
     expert and gate/up order back out of the assembled payload."""
-    return [w.to(torch.float32)], torch.zeros(w.shape[0], w.shape[1] // 32)
+    return [w.to(torch.float32)], w.abs().amax(dim=1, keepdim=True).repeat(
+        1, w.shape[1] // 32
+    )
 
 
 class TestSm12xMxfp6PayloadSkip(CustomTestCase):
     def _tagged_layer(self, **tags):
         method = _make_method(**tags)
         return _create_layer(method)
+
+    def test_env_attach_reports_a_stacked_source_with_too_few_experts(self):
+        """A stacked source shorter than the layer must be named, not raised as a
+        bare IndexError from the slice."""
+        too_few = {
+            "gate_up_proj": torch.zeros(
+                NUM_EXPERTS - 1, 2 * INTERMEDIATE, HIDDEN, dtype=torch.bfloat16
+            ),
+            "down_proj": torch.zeros(
+                NUM_EXPERTS - 1, HIDDEN, INTERMEDIATE, dtype=torch.bfloat16
+            ),
+        }
+        with self.assertRaises(RuntimeError) as ctx:
+            self._attach_from(
+                too_few,
+                [
+                    f"model.layers.{ENV_LAYER_ID}.mlp.experts.{suffix}"
+                    for suffix in ("gate_up_proj", "down_proj")
+                ],
+            )
+        self.assertIn(f"stores {NUM_EXPERTS - 1} experts", str(ctx.exception))
+
+    def test_env_attach_closes_its_shards_when_a_check_fails(self):
+        """A failed fill must still close the source: the arm owns the handle in an
+        ExitStack, and a leaked shard file would outlive the error."""
+
+        class _ClosingSrc(_LayoutSrcFile):
+            def __init__(self, tensors):
+                super().__init__(tensors)
+                self.closed = False
+
+            def __exit__(self, *exc):
+                self.closed = True
+                return False
+
+        def too_few_rows(w):  # fails the rows check on both weights
+            rows, cols = w.shape
+            return [torch.zeros(rows // 4, cols)], torch.zeros(rows // 4, cols // 32)
+
+        per_expert = {
+            "0.gate_proj.weight": torch.zeros(
+                INTERMEDIATE, HIDDEN, dtype=torch.bfloat16
+            ),
+            "0.up_proj.weight": torch.zeros(INTERMEDIATE, HIDDEN, dtype=torch.bfloat16),
+            "0.down_proj.weight": torch.zeros(
+                HIDDEN, INTERMEDIATE, dtype=torch.bfloat16
+            ),
+        }
+        src = _ClosingSrc(per_expert)
+        with mock.patch.object(
+            sm12x_mxfp6_moe, "quantize_mxfp6", side_effect=too_few_rows
+        ):
+            with self.assertRaises(RuntimeError):
+                self._attach_from(
+                    per_expert,
+                    [
+                        f"model.layers.{ENV_LAYER_ID}.mlp.experts.{e}.{suffix}.weight"
+                        for e in range(1)
+                        for suffix in ("gate_proj", "up_proj", "down_proj")
+                    ],
+                    src_file=src,
+                    num_experts=1,
+                )
+        self.assertTrue(src.closed, "the arm left its safetensors handle open")
 
     def test_env_tagged_layer_never_loads_nvfp4_payload(self):
         """An SGLANG_SM12X_MXFP6_LAYERS-tagged layer keeps no NVFP4 payload.
@@ -378,9 +458,10 @@ class TestSm12xMxfp6PayloadSkip(CustomTestCase):
         self.assertEqual(len(seen), 2 * NUM_EXPERTS)
         self.assertEqual(set(seen), {0.0}, "the attach read a draft subtree tensor")
 
-    def _attach_from(self, tensors, index, **layer_attrs):
+    def _attach_from(self, tensors, index, src_file=None, **layer_attrs):
         """Run the env arm against a source whose expert tensors are ``tensors``,
-        on a layer whose ``layer_attrs`` override the fixture's."""
+        on a layer whose ``layer_attrs`` override the fixture's. ``src_file``
+        replaces the source stand-in when a test needs its own."""
         method = _make_method(mxfp6_env_layer_id=ENV_LAYER_ID)
         layer = _create_layer(method)
         for name, value in layer_attrs.items():
@@ -388,7 +469,8 @@ class TestSm12xMxfp6PayloadSkip(CustomTestCase):
                 layer.moe_runner_config.is_gated = value
             else:
                 setattr(layer, name, value)
-        src_file = _LayoutSrcFile(tensors)
+        own_src = _LayoutSrcFile(tensors)
+        src_file = src_file or own_src
         with tempfile.TemporaryDirectory() as src:
             with open(f"{src}/model.safetensors.index.json", "w") as fh:
                 json.dump({"weight_map": {k: "s.safetensors" for k in index}}, fh)

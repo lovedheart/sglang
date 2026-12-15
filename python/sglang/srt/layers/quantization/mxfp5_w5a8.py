@@ -91,7 +91,7 @@ def _packed_cols(k: int, what: str) -> int:
 # nothing about the source, which a different tool produced, so both are probed.
 # A source weight must still be a plain float matrix; is_floating_point() alone
 # would accept float8_e4m3fn, i.e. an already-quantized checkpoint.
-_FLOAT_SOURCE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+FLOAT_SOURCE_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
 _SOURCE_EXPERT_BASES = ("layers.{id}.mlp.experts.", "layers.{id}.experts.")
@@ -479,6 +479,13 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
                 f"layers.{layer_id}.(mlp.)experts., so this layer cannot be "
                 "quantized from it."
             )
+        if "gate_up_proj" in keys:
+            raise RuntimeError(
+                f"W5A8 layer {layer_id}: {src!r} stores its experts as stacked "
+                f"{base}gate_up_proj, but the W5A8 requantizer reads one "
+                "gate_proj / up_proj / down_proj matrix per expert; point "
+                "SGLANG_SM12X_BF16_SRC at a per-expert BF16 checkpoint."
+            )
         handles: Dict[str, Any] = {}
         shards = contextlib.ExitStack()
 
@@ -505,10 +512,10 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
                     f"W5A8 layer {layer_id}: {key} is {tuple(tensor.shape)}, "
                     f"expected a per-expert {(rows, cols)} matrix."
                 )
-            if tensor.dtype not in _FLOAT_SOURCE_DTYPES:
+            if tensor.dtype not in FLOAT_SOURCE_DTYPES:
                 raise RuntimeError(
                     f"W5A8 layer {layer_id}: {key} is {tensor.dtype}, not one of "
-                    f"{[str(d) for d in _FLOAT_SOURCE_DTYPES]}; requantizing an "
+                    f"{[str(d) for d in FLOAT_SOURCE_DTYPES]}; requantizing an "
                     "already-quantized source would stack its error on top."
                 )
             return tensor
