@@ -129,6 +129,25 @@ def pick_dense_ks(tiles: int, k_blocks: int, device: torch.device) -> int:
 
 
 @debug_kernel_api
+def _require_flat(**tensors: torch.Tensor) -> None:
+    """Reject a strided tensor whose storage a cubin is about to index flat.
+
+    The kernels take raw pointers and compute every address themselves, so a
+    strided argument is not an error inside them: it reads (or writes) the wrong
+    elements and returns a plausible number, with no device-side assert and
+    nothing observable in the output. Refuse it rather than call .contiguous(),
+    which would silently copy -- the weight slabs are GiB, so a caller mistake
+    would turn into a memory blow-up instead of a traceback.
+    """
+    for name, t in tensors.items():
+        if not t.is_contiguous():
+            raise ValueError(
+                f"{name} must be contiguous: the cubin addresses it flat, so a "
+                f"strided view of {tuple(t.shape)} would compute from the wrong "
+                "elements instead of failing"
+            )
+
+
 def w5a8_gemm(
     A_u8: torch.Tensor,
     Bp: torch.Tensor,
@@ -145,8 +164,9 @@ def w5a8_gemm(
     (16B-padded); a_s: fp32 [M,K/128]; w_e8: uint8 [N/32,K/32] ue8m0.
     WSP/CNT/KS optional: omitted -> :func:`pick_dense_ks` picks KS and a
     zeroed workspace is allocated (pass a cached pair for CUDA-graph use).
-    Returns C.
+    Every tensor must be contiguous (:func:`_require_flat`). Returns C.
     """
+    _require_flat(A_u8=A_u8, Bp=Bp, C=C, a_s=a_s, w_e8=w_e8)
     m, k = A_u8.shape
     n = w_e8.shape[0] * _TILE_N
     tiles = ((m + _TILE_M - 1) // _TILE_M) * (n // _TILE_N)
@@ -184,8 +204,10 @@ def w5a8_moe_grouped(
     0xFFFFFFFF = spare tile (graph bucket) -> CTA exits. Grid is
     (len(MAP), N/32, KS). KS=1 is the measured rule for grouped launches
     (P2d: KS4 cost +37% on T600/E64); KS>1 needs a tiles_cap*(N/32)-sized
-    WSP/CNT (caller-owned for graph capture).
+    WSP/CNT (caller-owned for graph capture). Every tensor must be contiguous
+    (:func:`_require_flat`).
     """
+    _require_flat(A_u8=A_u8, Bp=Bp, C=C, a_s=a_s, w_e8=w_e8, MAP=MAP)
     if KS == 1:
         if WSP is None or CNT is None:
             WSP, CNT = _dummy(A_u8.device)

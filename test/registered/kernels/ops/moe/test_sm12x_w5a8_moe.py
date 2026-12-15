@@ -177,6 +177,59 @@ class TestDense:
 
 
 class TestGrouped:
+    def test_cubin_wrappers_reject_strided_arguments(self):
+        """The cubin takes raw pointers and computes every address itself, so a
+        strided view is not an error inside it: it reads the wrong elements and
+        returns a plausible number, with no device-side assert and nothing wrong
+        looking in the output. The wrappers must refuse it rather than call
+        .contiguous() and silently copy a GiB weight slab. One case per argument,
+        each with the right shape and a stride the shape guard cannot see."""
+        k, n, rows = 256, 64, 16
+        ok = {
+            "A_u8": torch.zeros(rows, k, dtype=torch.uint8, device="cuda"),
+            "Bp": torch.zeros(n, 5 * k // 8, dtype=torch.uint8, device="cuda"),
+            "C": torch.zeros(rows, n, dtype=torch.bfloat16, device="cuda"),
+            "a_s": torch.zeros(rows, k // 128, dtype=torch.float32, device="cuda"),
+            "w_e8": torch.zeros(n // 32, k // 32, dtype=torch.uint8, device="cuda"),
+        }
+        map_ok = torch.zeros(2, dtype=torch.int32, device="cuda")
+        for name, t in list(ok.items()) + [("MAP", map_ok)]:
+            if name == "MAP":
+                strided = torch.zeros(4, dtype=torch.int32, device="cuda")[::2]
+            else:
+                wide = torch.zeros(
+                    *t.shape[:-1], 2 * t.shape[-1], dtype=t.dtype, device="cuda"
+                )
+                strided = wide[..., ::2]
+            assert strided.shape == t.shape, name
+            assert not strided.is_contiguous(), (
+                f"{name}: a size-1 last dim is contiguous"
+            )
+            args = dict(ok)
+            args[name] = strided
+            with pytest.raises(ValueError, match=f"^{name} must be contiguous"):
+                w5a8_moe_grouped(
+                    args["A_u8"],
+                    args["Bp"],
+                    args["C"],
+                    args["a_s"],
+                    args["w_e8"],
+                    args["MAP"] if name == "MAP" else map_ok,
+                    n,
+                    k,
+                    KS=1,
+                )
+            if name != "MAP":  # the dense entry has no tile map
+                with pytest.raises(ValueError, match=f"^{name} must be contiguous"):
+                    w5a8_gemm(
+                        args["A_u8"], args["Bp"], args["C"], args["a_s"], args["w_e8"]
+                    )
+        # A contiguous call must still work: the guard may not reject the shapes
+        # or dtypes the cubin actually takes.
+        C = torch.zeros(rows, n, dtype=torch.bfloat16, device="cuda")
+        w5a8_gemm(ok["A_u8"], ok["Bp"], C, ok["a_s"], ok["w_e8"], KS=1)
+        torch.cuda.synchronize()
+
     def test_t60_e16_topk8(self):
         T, E, topk, n, k = 60, 16, 8, 1024, 1536
         g = torch.Generator(device="cpu").manual_seed(3)
