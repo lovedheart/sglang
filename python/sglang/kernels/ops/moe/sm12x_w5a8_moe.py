@@ -128,6 +128,102 @@ def pick_dense_ks(tiles: int, k_blocks: int, device: torch.device) -> int:
     return cands[0] if cands else 1
 
 
+# E2M2 (exponent bias 1): the 16 positive values a payload code names, in code
+# order. The producer's scale keeps amax/scale in (3, 6], so the top code (7) is
+# unreachable -- real checkpoints store zero of them.
+_W5_E2M2 = (
+    0.0,
+    0.25,
+    0.5,
+    0.75,
+    1.0,
+    1.25,
+    1.5,
+    1.75,
+    2.0,
+    2.5,
+    3.0,
+    3.5,
+    4.0,
+    5.0,
+    6.0,
+    7.0,
+)
+_W5_SCALE_MAX = 6.0
+_W5_MIDPOINTS = tuple((a + b) / 2 for a, b in zip(_W5_E2M2, _W5_E2M2[1:]))
+
+
+def quantize_w5a8(
+    weight: torch.Tensor, block: int = 32
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize one ``[N, K]`` weight the way the W5A8 checkpoints are built.
+
+    Returns ``(packed, scale_e8)``: ``packed`` is uint8 ``[N, 5K/8]`` holding the
+    row-packed 5-bit codes (sign in bit 4, E2M2 magnitude in bits 3:0, eight
+    codes per five bytes, LSB first); ``scale_e8`` is uint8
+    ``[N/block, K/block]`` holding the power-of-two exponent plus 127 per
+    ``block x block`` tile. Whether ``5K/8`` is a legal row stride for the
+    kernels is the loader's question, not this function's.
+
+    Bit-identical to the ``build_w5_ckpt.py`` producer: float64 grid math,
+    ``scale = 2 ** ceil(log2(amax / 6))`` per tile, round-to-nearest with ties
+    **toward zero** (at an exact midpoint the smaller magnitude wins, which is
+    what ``torch.bucketize(..., right=False)`` does -- ties are 1.9% of a real
+    expert's elements and ``right=True`` would change 3.4% of the packed
+    bytes), and -0 folded into +0 (the producer emits no code 16).
+    ``float64`` is not cosmetic -- the tie tests are exact rational comparisons,
+    and a float32 weight promotes differently. The loader hands it CPU tensors
+    for the same reason: ``log2`` of a non-dyadic amax is the one step whose
+    rounding could differ between backends, and the scale byte hangs on it.
+
+    Raises ``ValueError`` if ``N`` or ``K`` is not a multiple of ``block``: a
+    partial tile has no scale the kernel could read.
+    """
+    if weight.ndim != 2:
+        raise ValueError(f"expected a 2-D weight, got shape {tuple(weight.shape)}")
+    n, k = weight.shape
+    if n % block or k % block:
+        raise ValueError(
+            f"W5A8 tiles are {block}x{block}: a {n}x{k} weight has partial tiles"
+        )
+    w = weight.to(torch.float64)
+    mids = torch.tensor(_W5_MIDPOINTS, dtype=torch.float64, device=weight.device)
+    nb, kb = n // block, k // block
+    tiles = (
+        w.reshape(nb, block, kb, block)
+        .permute(0, 2, 1, 3)
+        .reshape(nb, kb, block * block)
+    )
+    amax = tiles.abs().amax(-1)
+    # The producer divides by 6, not by the grid max 7: amax/scale lands in
+    # (3, 6]. An all-zero tile would take log2(0); the kernel rejects a zero
+    # scale byte, so the exponent floor is the tie-breaker there.
+    exp = torch.ceil(
+        torch.log2(amax.clamp(min=torch.finfo(torch.float32).tiny) / _W5_SCALE_MAX)
+    )
+    exp = exp.clamp(min=-126.0, max=127.0)
+    scale = torch.pow(2.0, exp)
+    scaled = (tiles / scale[:, :, None]).clamp(-_W5_E2M2[-1], _W5_E2M2[-1])
+    idx = torch.bucketize(scaled.abs().contiguous(), mids, right=False)
+    code = (idx + 16 * (scaled < 0)).to(torch.uint8)
+    code = torch.where(idx == 0, torch.zeros_like(idx), code).to(torch.uint8)
+    code = code.reshape(nb, kb, block, block).permute(0, 2, 1, 3).reshape(n, k)
+
+    # Eight codes per five bytes, LSB first: code i of the group sits at bit 5i
+    # of a 40-bit little-endian word.
+    dev = weight.device
+    shifts = torch.arange(0, 40, 5, dtype=torch.int64, device=dev)
+    words = (code.to(torch.int64).view(n, k // 8, 8) << shifts).sum(-1)
+    bytes_out = (
+        words[:, :, None]
+        >> (8 * torch.arange(5, dtype=torch.int64, device=dev))[None, None, :]
+    ) & 0xFF
+    return (
+        bytes_out.to(torch.uint8).reshape(n, 5 * k // 8),
+        (exp + 127).to(torch.uint8),
+    )
+
+
 def _require_flat(**tensors: torch.Tensor) -> None:
     """Fail fast, in Python, on a strided tensor the cubin is about to index.
 

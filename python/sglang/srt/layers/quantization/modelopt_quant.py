@@ -895,7 +895,7 @@ def _is_draft_moe_prefix(prefix: str) -> bool:
 
 def _mxfp6_env_tag(method, prefix: str) -> None:
     """Tag a W4A16/NVFP4 MoE method to be requantized to MXFP6 from
-    ``SGLANG_SM12X_MXFP6_BF16_SRC`` at load time when its layer id is listed
+    ``SGLANG_SM12X_BF16_SRC`` at load time when its layer id is listed
     in ``SGLANG_SM12X_MXFP6_LAYERS``. Gating on the module prefix (not the
     runtime layer_id) keeps draft models, whose single layer is also id 0,
     off the MXFP6 arm."""
@@ -2792,7 +2792,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
     # MXFP6 arm: ``mxfp6_baked_layer_id`` for a layer whose experts the
     # served checkpoint bakes as MXFP6 sidecar tensors, ``mxfp6_env_layer_id``
     # for a layer listed in SGLANG_SM12X_MXFP6_LAYERS that is requantized
-    # from SGLANG_SM12X_MXFP6_BF16_SRC.
+    # from SGLANG_SM12X_BF16_SRC.
     mxfp6_baked_layer_id: int | None = None
     mxfp6_env_layer_id: int | None = None
 
@@ -3017,7 +3017,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         if mxfp6:
             # This layer runs the MXFP6 arm: its experts come from the
             # checkpoint's baked sidecar tensors or are requantized from
-            # SGLANG_SM12X_MXFP6_BF16_SRC (see _maybe_attach_sm12x_mxfp6).
+            # SGLANG_SM12X_BF16_SRC (see _maybe_attach_sm12x_mxfp6).
             # The packed NVFP4 payload is never consumed, so drop the
             # checkpoint writes and (below) allocate it zero-sized.
             def weight_loader(*args, **kwargs):
@@ -3396,10 +3396,10 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         env_id = self.mxfp6_env_layer_id
         if env_id is None:
             return False
-        src = envs.SGLANG_SM12X_MXFP6_BF16_SRC.get()
+        src = envs.SGLANG_SM12X_BF16_SRC.get()
         if not src:
             raise RuntimeError(
-                "SGLANG_SM12X_MXFP6_LAYERS requires SGLANG_SM12X_MXFP6_BF16_SRC "
+                "SGLANG_SM12X_MXFP6_LAYERS requires SGLANG_SM12X_BF16_SRC "
                 "pointing at the original BF16 checkpoint; requantizing from "
                 "the served NVFP4 weights would stack its error on top."
             )

@@ -1,23 +1,36 @@
-"""CPU config-parsing tests for the mxfp5_w5a8 (W5A8_E2M2_UE8M0) method.
+"""CPU tests for the mxfp5_w5a8 (W5A8_E2M2_UE8M0) method: checkpoint parsing
+and the BF16-on-the-fly requantization arm.
 
 The W5A8 checkpoint is detected from ``hf_quant_config.json`` (or a
-``config.json`` quantization_config naming the method) and its packing rules
-are arithmetic, so every path exercised here runs on CPU.
+``config.json`` quantization_config naming the method), its packing rules are
+arithmetic, and requantization reads safetensors on CPU, so every path here
+runs without a GPU.
 """
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
-register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+register_cpu_ci(est_time=6, suite="base-a-test-cpu")
 
+import os
+import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import torch
+
+from sglang.kernels.ops.moe.sm12x_w5a8_moe import quantize_w5a8
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization import (
     BASE_QUANTIZATION_METHODS,
     get_quantization_config,
 )
 from sglang.srt.layers.quantization.mxfp5_w5a8 import (
     Mxfp5W5A8Config,
+    Mxfp5W5A8MoEMethod,
+    _discard_weight,
     _packed_cols,
+    _w5a8_requant_layer_id,
 )
 from sglang.test.test_utils import CustomTestCase
 
@@ -83,6 +96,447 @@ class TestMxfp5W5A8Config(CustomTestCase):
         # ...and K=80 packs to 50 B, below the kernel's 16-byte row stride.
         with self.assertRaises(NotImplementedError):
             _packed_cols(80, "hidden")
+
+
+class TestMxfp5W5A8Requant(CustomTestCase):
+    """The on-the-fly BF16 -> W5A8 arm (SGLANG_SM12X_BF16_SRC)."""
+
+    HIDDEN = 512
+    INTERMEDIATE = 128
+    EXPERTS = 2
+
+    def test_quantize_recipe_is_pinned(self):
+        # Golden bytes from Ling-3.0-tiny -> Ling-3.0-tiny-W5A8 (layer 1,
+        # expert 0, gate_proj row 0): the first 16 real weights of a block
+        # whose amax is the real 0.10791015625. These pin the producer's scale
+        # rule (2 ** ceil(log2(amax / 6))), its E2M2 rounding, the -0 -> +0
+        # folding (weight -0.00031280517578125 codes to 0, not 16) and the
+        # 8-codes-per-5-bytes LSB-first row packing, without needing the ckpt.
+        row0 = [
+            -0.034912109375,
+            0.0224609375,
+            0.0087890625,
+            0.050048828125,
+            0.039794921875,
+            -0.003570556640625,
+            0.03759765625,
+            0.044921875,
+            0.0208740234375,
+            -0.0908203125,
+            0.00933837890625,
+            -0.00031280517578125,
+            0.0162353515625,
+            0.038818359375,
+            -0.023193359375,
+            0.00726318359375,
+        ]
+        weight = torch.zeros(32, 32, dtype=torch.bfloat16)
+        weight[0, :16] = torch.tensor(row0, dtype=torch.bfloat16)
+        weight[1, 0] = 0.10791015625
+        packed, scale = quantize_w5a8(weight)
+        self.assertEqual(int(scale[0, 0]), 122)  # scale 2 ** -5
+        self.assertEqual(
+            packed[0, :10].tolist(), [116, 4, 83, 64, 49, 67, 7, 32, 202, 12]
+        )
+
+    def setUp(self):
+        self.src = None
+
+    def _write_bf16_ckpt(self, dirpath):
+        """A per-expert BF16 checkpoint: experts.{e}.{gate,up,down}_proj.weight."""
+        import json
+        import os
+
+        from safetensors.torch import save_file
+
+        g = torch.Generator().manual_seed(7)
+        tensors = {
+            "model.layers.0.mlp.experts.0.gate_proj.weight": torch.randn(
+                self.INTERMEDIATE, self.HIDDEN, generator=g, dtype=torch.float32
+            ).to(torch.bfloat16),
+            "model.layers.0.mlp.experts.0.up_proj.weight": torch.randn(
+                self.INTERMEDIATE, self.HIDDEN, generator=g, dtype=torch.float32
+            ).to(torch.bfloat16),
+            # down_proj maps hidden <- intermediate, so its K is the small dim.
+            "model.layers.0.mlp.experts.0.down_proj.weight": torch.randn(
+                self.HIDDEN, self.INTERMEDIATE, generator=g, dtype=torch.float32
+            ).to(torch.bfloat16),
+        }
+        tensors["model.layers.0.mlp.experts.1.gate_proj.weight"] = -tensors[
+            "model.layers.0.mlp.experts.0.up_proj.weight"
+        ]
+        tensors["model.layers.0.mlp.experts.1.up_proj.weight"] = (
+            tensors["model.layers.0.mlp.experts.0.down_proj.weight"]
+            .reshape(self.INTERMEDIATE, self.HIDDEN)
+            .clone()
+        )
+        tensors["model.layers.0.mlp.experts.1.down_proj.weight"] = torch.zeros(
+            self.HIDDEN, self.INTERMEDIATE, dtype=torch.bfloat16
+        )
+        save_file(tensors, os.path.join(dirpath, "model.safetensors"))
+        with open(os.path.join(dirpath, "model.safetensors.index.json"), "w") as fh:
+            json.dump(
+                {
+                    "metadata": {"total_size": 0},
+                    "weight_map": {k: "model.safetensors" for k in tensors},
+                },
+                fh,
+            )
+        return tensors
+
+    def _method(self, prefix="model.layers.0.mlp.experts"):
+        # __init__ demands an SM120 device and the sm12x_mxfp5 runner; the
+        # requant path needs neither, so build the instance without it.
+        method = Mxfp5W5A8MoEMethod.__new__(Mxfp5W5A8MoEMethod)
+        method.prefix = prefix
+        return method
+
+    class _Layer(torch.nn.Module):
+        # Only what the W5A8 weight path reads from a FusedMoE module.
+
+        def __init__(self, experts):
+            super().__init__()
+            self.num_local_experts = experts
+            self.moe_ep_size = 1
+            self.moe_tp_size = 1
+            self.moe_runner_config = SimpleNamespace(is_gated=True)
+
+    def _layer(self):
+        return self._Layer(self.EXPERTS)
+
+    def test_ties_take_the_smaller_magnitude(self):
+        # A tie sits between two grid values; the producer keeps the smaller
+        # one. right=True in the bucketize would change 3.4% of the bytes of a
+        # real expert, so the direction is part of the contract.
+        tied = [0.125, 0.375, 0.625, 1.125, 2.25, 4.5, 5.5]
+        weight = torch.zeros(32, 32, dtype=torch.bfloat16)
+        weight[0, : len(tied)] = torch.tensor(tied, dtype=torch.bfloat16)
+        weight[0, 8 : 8 + len(tied)] = -torch.tensor(tied, dtype=torch.bfloat16)
+        weight[1, 0] = 6.0  # amax 6 -> scale 2**0, so the values are pre-scaled
+        packed, scale = quantize_w5a8(weight)
+        self.assertEqual(int(scale[0, 0]), 127)
+        codes = []
+        for word in range(2):
+            bits = sum(int(packed[0, 5 * word + j]) << (8 * j) for j in range(5))
+            codes += [(bits >> (5 * i)) & 31 for i in range(8)]
+        # Grid 0, .25, .5, .75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 5, 6, 7:
+        # each tie below sits between two of those and takes the lower index.
+        self.assertEqual(codes[:7], [0, 1, 2, 4, 8, 12, 13])
+        # Sign is bit 4, except that a magnitude of 0 folds -0 into +0 (the
+        # producer emits no code 16), which is why -0.125 reads back as 0.
+        self.assertEqual(codes[8:15], [0, 17, 18, 20, 24, 28, 29])
+
+    def test_gate_needs_a_non_empty_src(self):
+        # An empty src must not arm the path: os.path.join("", ...) would read
+        # the weights out of the process's working directory.
+        from sglang.srt.environ import envs
+
+        with (
+            envs.SGLANG_SM12X_BF16_SRC.override(""),
+            envs.SGLANG_SM12X_W5A8_LAYERS.override(""),
+        ):
+            self.assertEqual(_w5a8_requant_layer_id("model.layers.0.mlp.experts"), -1)
+
+    def test_requant_reads_the_target_layer_not_the_draft(self):
+        # mtp.layers.0.<...> carries the same layer id, so a bare suffix match
+        # would quantize the draft's weights into target layer 0.
+        import json
+
+        from safetensors.torch import save_file
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.src = tmp
+            tensors = self._write_bf16_ckpt(tmp)
+            g = torch.Generator().manual_seed(99)
+            draft = {
+                k.replace("model.layers.0.", "mtp.layers.0."): torch.randn(
+                    v.shape, generator=g, dtype=torch.float32
+                ).to(torch.bfloat16)
+                for k, v in tensors.items()
+            }
+            save_file(draft, os.path.join(tmp, "draft.safetensors"))
+            index = os.path.join(tmp, "model.safetensors.index.json")
+            with open(index) as fh:
+                weight_map = json.load(fh)["weight_map"]
+            # Insert the draft entries first: a bare suffix match then finds
+            # them before the target layer's own key.
+            weight_map = {**{k: "draft.safetensors" for k in draft}, **weight_map}
+            with open(index, "w") as fh:
+                json.dump({"metadata": {}, "weight_map": weight_map}, fh)
+
+            method, layer = self._method(), self._layer()
+            self._create(method, layer)
+            with (
+                envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                envs.SGLANG_SM12X_W5A8_LAYERS.override(""),
+            ):
+                method.process_weights_after_loading(layer)
+            packed, _ = quantize_w5a8(
+                tensors["model.layers.0.mlp.experts.0.gate_proj.weight"]
+            )
+            self.assertTrue(
+                torch.equal(layer.w13_weight.data[0, : self.INTERMEDIATE], packed),
+                "the fill used the draft subtree's tensor, not the target layer's",
+            )
+
+    def test_gate_warns_only_for_a_layer_it_selected(self):
+        # A missing BF16 source is a misconfiguration only for a layer the id
+        # list actually names, and the layer then falls back to the served
+        # checkpoint rather than staying zero-filled.
+        from sglang.srt.layers.quantization import mxfp5_w5a8
+
+        once = mxfp5_w5a8.logger.warning_once
+        reset = getattr(once, "cache_clear", None)
+        self.assertIsNotNone(
+            reset, "warning_once is deduplicated; the test needs to reset it"
+        )
+        with (
+            envs.SGLANG_SM12X_W5A8_LAYERS.override("137"),
+            envs.SGLANG_SM12X_BF16_SRC.override(None),
+        ):
+            # warning_once is an lru_cache over (logger, message): an earlier
+            # test in this process can already have cached the message, which
+            # would make assertNoLogs pass for the wrong reason.
+            reset()
+            with self.assertNoLogs(mxfp5_w5a8.logger.name, level="WARNING"):
+                self.assertEqual(
+                    _w5a8_requant_layer_id("model.layers.0.mlp.experts"), -1
+                )
+            reset()
+            with self.assertLogs(mxfp5_w5a8.logger.name, level="WARNING") as logs:
+                self.assertEqual(
+                    _w5a8_requant_layer_id("model.layers.137.mlp.experts"), -1
+                )
+            self.assertIn("137", logs.output[0])
+            self.assertIn("served", logs.output[0])
+
+    def test_the_requant_arms_agree_on_layer_identity(self):
+        # MXFP6 and W5A8 keep local copies of the same two patterns, so a fix
+        # applied to one arm alone would make them disagree on which module
+        # prefix names a target MoE layer and which subtree is a draft.
+        from sglang.srt.layers.quantization import modelopt_quant, mxfp5_w5a8
+
+        self.assertEqual(
+            mxfp5_w5a8._W5A8_MOE_LAYER_RE.pattern,
+            modelopt_quant._MXFP6_MOE_LAYER_RE.pattern,
+        )
+        self.assertEqual(
+            mxfp5_w5a8._DRAFT_MOE_PREFIX_RE.pattern,
+            modelopt_quant._DRAFT_MOE_PREFIX_RE.pattern,
+        )
+
+    def test_requant_closes_its_shards_when_a_check_fails(self):
+        # safetensors' safe_open has no close(), only __exit__, so an ExitStack
+        # owns the shard handles; a failed fill must not leave them open.
+        import json
+        import os
+
+        import safetensors
+
+        opened = []
+
+        class Watched:
+            def __init__(self, inner):
+                self.inner, self.closed = inner, False
+
+            def __enter__(self):
+                self.inner.__enter__()
+                return self
+
+            def __exit__(self, *exc):
+                self.closed = True
+                return self.inner.__exit__(*exc)
+
+            def get_tensor(self, key):
+                return self.inner.get_tensor(key)
+
+        # The requant path imports safe_open from safetensors at call time.
+        real = safetensors.safe_open
+        safetensors.safe_open = lambda *a, **kw: (
+            opened.append(Watched(real(*a, **kw))) or opened[-1]
+        )
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                self.src = tmp
+                self._write_bf16_ckpt(tmp)
+                index = os.path.join(tmp, "model.safetensors.index.json")
+                with open(index) as fh:
+                    weight_map = json.load(fh)["weight_map"]
+                del weight_map["model.layers.0.mlp.experts.1.up_proj.weight"]
+                with open(index, "w") as fh:
+                    json.dump({"metadata": {}, "weight_map": weight_map}, fh)
+
+                method, layer = self._method(), self._layer()
+                self._create(method, layer)
+                with (
+                    envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                    envs.SGLANG_SM12X_W5A8_LAYERS.override(""),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        method.process_weights_after_loading(layer)
+        finally:
+            safetensors.safe_open = real
+        self.assertTrue(opened, "the fill never opened a shard handle")
+        self.assertTrue(all(h.closed for h in opened), "a shard handle leaked")
+
+    def test_gate_needs_src_and_lists_layers(self):
+        with envs.SGLANG_SM12X_BF16_SRC.override("/ckpt"):
+            with envs.SGLANG_SM12X_W5A8_LAYERS.override(None):
+                self.assertEqual(
+                    _w5a8_requant_layer_id("model.layers.1.mlp.experts"), -1
+                )
+            # An empty list covers every MoE layer; a non-empty one only its ids.
+            with envs.SGLANG_SM12X_W5A8_LAYERS.override(""):
+                self.assertEqual(
+                    _w5a8_requant_layer_id("model.layers.1.mlp.experts"), 1
+                )
+                # A draft (MTP/NEXTN) subtree renumbers from 0: never requantized.
+                self.assertEqual(_w5a8_requant_layer_id("mtp.layers.1.mlp.experts"), -1)
+                # Only the routed experts are quantized, never the shared expert.
+                self.assertEqual(
+                    _w5a8_requant_layer_id("model.layers.1.mlp.shared_expert"), -1
+                )
+            with envs.SGLANG_SM12X_W5A8_LAYERS.override("1, 4"):
+                self.assertEqual(
+                    _w5a8_requant_layer_id("model.layers.1.mlp.experts"), 1
+                )
+                self.assertEqual(
+                    _w5a8_requant_layer_id("model.layers.2.mlp.experts"), -1
+                )
+        with envs.SGLANG_SM12X_BF16_SRC.override(None):
+            with envs.SGLANG_SM12X_W5A8_LAYERS.override(""):
+                self.assertEqual(
+                    _w5a8_requant_layer_id("model.layers.1.mlp.experts"), -1
+                )
+
+    def test_src_alias_still_gates(self):
+        # The old MXFP6-specific name of the knob keeps working, with a warning.
+        with patch.dict("os.environ", {"SGLANG_SM12X_MXFP6_BF16_SRC": "/ckpt"}):
+            # The alias fires only while the canonical key is absent; patch.dict
+            # puts a popped key back on exit.
+            os.environ.pop("SGLANG_SM12X_BF16_SRC", None)
+            with envs.SGLANG_SM12X_W5A8_LAYERS.override("3"):
+                with self.assertWarns(FutureWarning):
+                    self.assertEqual(
+                        _w5a8_requant_layer_id("model.layers.3.mlp.experts"), 3
+                    )
+
+    def _create(self, method, layer):
+        # The gate is evaluated in create_weights, exactly as at load time.
+        with (
+            envs.SGLANG_SM12X_BF16_SRC.override(self.src),
+            envs.SGLANG_SM12X_W5A8_LAYERS.override(""),
+        ):
+            method.create_weights(
+                layer=layer,
+                num_experts=self.EXPERTS,
+                hidden_size=self.HIDDEN,
+                intermediate_size_per_partition=self.INTERMEDIATE,
+                params_dtype=torch.bfloat16,
+                weight_loader=self.forbidden_loader,
+                moe_intermediate_size=self.INTERMEDIATE,
+            )
+
+    def forbidden_loader(self, *args, **kwargs):
+        raise AssertionError("the requant path must not read the checkpoint")
+
+    def test_requant_fills_the_packed_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.src = tmp
+            tensors = self._write_bf16_ckpt(tmp)
+            method = self._method()
+            layer = self._layer()
+            self._create(method, layer)
+            with (
+                envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                envs.SGLANG_SM12X_W5A8_LAYERS.override(""),
+            ):
+                # The loader has to be the discarding one: with a BF16 source it
+                # would otherwise be handed gate_proj tensors that cannot fit a
+                # uint8 payload, and with a W5A8 source its bytes would be
+                # overwritten after it had already been read.
+                for name in (
+                    "w13_weight",
+                    "w13_weight_scale_e8",
+                    "w2_weight",
+                    "w2_weight_scale_e8",
+                ):
+                    self.assertIs(
+                        getattr(layer, name).weight_loader,
+                        _discard_weight,
+                        f"{name} is still loaded from the served checkpoint",
+                    )
+                method.process_weights_after_loading(layer)
+
+            # Each projection quantizes on its own; w13 is [gate rows; up rows].
+            for e, (gate, up) in enumerate(
+                (
+                    (
+                        tensors["model.layers.0.mlp.experts.0.gate_proj.weight"],
+                        tensors["model.layers.0.mlp.experts.0.up_proj.weight"],
+                    ),
+                    (
+                        tensors["model.layers.0.mlp.experts.1.gate_proj.weight"],
+                        tensors["model.layers.0.mlp.experts.1.up_proj.weight"],
+                    ),
+                )
+            ):
+                for half, src in ((0, gate), (1, up)):
+                    packed, scale = quantize_w5a8(src)
+                    rows = slice(
+                        half * self.INTERMEDIATE, (half + 1) * self.INTERMEDIATE
+                    )
+                    # The scale grid is block-indexed, not row-indexed.
+                    scale_rows = slice(rows.start // 32, rows.stop // 32)
+                    self.assertTrue(
+                        torch.equal(layer.w13_weight.data[e, rows], packed),
+                        f"w13 expert {e} half {half} != quantize_w5a8",
+                    )
+                    self.assertTrue(
+                        torch.equal(
+                            layer.w13_weight_scale_e8.data[e, scale_rows], scale
+                        )
+                    )
+                packed, scale = quantize_w5a8(
+                    tensors[f"model.layers.0.mlp.experts.{e}.down_proj.weight"]
+                )
+                self.assertTrue(torch.equal(layer.w2_weight.data[e], packed))
+                self.assertTrue(torch.equal(layer.w2_weight_scale_e8.data[e], scale))
+            # A W5A8 row is exactly 5K/8 bytes: _packed_cols rejects a K whose
+            # row would need padding, so the fill must land on the full width.
+            self.assertEqual(
+                layer.w13_weight.shape[2], _packed_cols(self.HIDDEN, "hidden")
+            )
+
+    def test_requant_reports_a_missing_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_bf16_ckpt(tmp)
+            self.src = tmp
+            method = self._method()
+            layer = self._layer()
+            self._create(method, layer)
+            with (
+                envs.SGLANG_SM12X_BF16_SRC.override(tmp + "/nope"),
+                envs.SGLANG_SM12X_W5A8_LAYERS.override(""),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "index.json"):
+                    method.process_weights_after_loading(layer)
+            # Expert 1 has no up_proj once we drop its key from the index.
+            import json
+            import os
+
+            index_path = os.path.join(tmp, "model.safetensors.index.json")
+            with open(index_path) as fh:
+                index = json.load(fh)
+            del index["weight_map"]["model.layers.0.mlp.experts.1.up_proj.weight"]
+            with open(index_path, "w") as fh:
+                json.dump(index, fh)
+            with (
+                envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                envs.SGLANG_SM12X_W5A8_LAYERS.override(""),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "experts.1.up_proj"):
+                    method.process_weights_after_loading(layer)
 
 
 if __name__ == "__main__":

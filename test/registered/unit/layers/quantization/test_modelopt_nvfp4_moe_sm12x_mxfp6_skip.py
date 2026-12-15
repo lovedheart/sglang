@@ -269,7 +269,7 @@ class TestSm12xMxfp6PayloadSkip(CustomTestCase):
                 return [torch.zeros(rows, cols)], torch.zeros(rows, cols // 32)
 
             with (
-                envs.SGLANG_SM12X_MXFP6_BF16_SRC.override(src),
+                envs.SGLANG_SM12X_BF16_SRC.override(src),
                 mock.patch("safetensors.safe_open", return_value=_FakeSrcFile()),
                 mock.patch.object(
                     sm12x_mxfp6_moe, "quantize_mxfp6", side_effect=fake_quantize

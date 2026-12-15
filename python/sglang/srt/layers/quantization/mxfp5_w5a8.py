@@ -1,11 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """W5A8 (a.k.a. MXFP5) MoE checkpoints: E2M2 weight codes + ue8m0 block scales.
 
-Producer: ``~/gemm_dev/w5/build_w5_ckpt.py``. Per expert projection it writes
-``.weight`` = uint8 ``[N, 5K/8]`` (E2M2 codes, 8 codes per 5 bytes, LSB-first)
-and ``.weight_scale_e8`` = uint8 ``[N/32, K/32]`` (bias-127 exponent of
-``ceil(amax / 6)`` per 32x32 block), plus an ``hf_quant_config.json`` with
-``quant_algo = W5A8_E2M2_UE8M0``.
+Per expert projection a checkpoint stores ``.weight`` = uint8 ``[N, 5K/8]``
+(E2M2 codes, 8 codes per 5 bytes, LSB-first) and ``.weight_scale_e8`` = uint8
+``[N/32, K/32]`` (bias-127 exponent of the power-of-two scale
+``2 ** ceil(log2(amax / 6))`` of each 32x32 block), plus an
+``hf_quant_config.json`` with ``quant_algo = W5A8_E2M2_UE8M0``.
+``sm12x_w5a8_moe.quantize_w5a8`` reproduces those bytes exactly, which is what
+lets a BF16 checkpoint be quantized at load time instead (see
+``Mxfp5W5A8MoEMethod._requant_from_bf16``).  The rule is nearest-of-16 E2M2
+signed-magnitude codes with **ties toward zero** (an exact midpoint keeps the
+smaller magnitude; ties are 1.9% of a real expert's elements), -0 folded into
++0, eight codes per five bytes LSB-first.
 
 Only the routed-expert projections are quantized; attention, dense MLP and
 shared-expert weights stay in the checkpoint's own BF16, so every non-FusedMoE
@@ -14,10 +20,17 @@ layer is handed back to the unquantized method.
 
 from __future__ import annotations
 
+import contextlib
+import json
+import logging
+import os
+import re
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
 
+from sglang.kernels.ops.moe.sm12x_w5a8_moe import quantize_w5a8
+from sglang.srt.environ import envs
 from sglang.srt.layers.moe import MoeRunner, MoeRunnerConfig
 from sglang.srt.layers.moe.utils import get_moe_runner_backend
 from sglang.srt.layers.quantization.base_config import (
@@ -27,6 +40,8 @@ from sglang.srt.layers.quantization.base_config import (
 )
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_platform
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher import (
@@ -64,6 +79,48 @@ def _packed_cols(k: int, what: str) -> int:
             f"be a multiple of {_PACKED_ROW_BYTES} bytes."
         )
     return packed
+
+
+_W5A8_MOE_LAYER_RE = re.compile(r"layers\.(\d+)\.mlp\.experts$")
+# A speculative-decode (MTP/NEXTN) subtree renumbers its layers from 0, so the
+# ids in SGLANG_SM12X_W5A8_LAYERS name the target model, never the draft.
+_DRAFT_MOE_PREFIX_RE = re.compile(r"(?:^|\.)mtp\.")
+
+
+def _w5a8_requant_layer_id(prefix: str) -> int:
+    """The target-model layer this MoE should requantize from BF16, else -1.
+
+    Gating on the module prefix (not the runtime layer id) is what keeps a
+    draft model, whose single layer also carries id 0, off this arm.  An unset
+    ``SGLANG_SM12X_W5A8_LAYERS`` turns the path off; an empty value covers every
+    MoE layer; any other value lists the ids.  Both that list and
+    ``SGLANG_SM12X_BF16_SRC`` are required -- naming layers without a weight
+    source is a configuration mistake, so it warns instead of quietly serving
+    zero weights.
+    """
+    match = _W5A8_MOE_LAYER_RE.search(prefix)
+    if match is None or _DRAFT_MOE_PREFIX_RE.search(prefix):
+        return -1
+    spec = envs.SGLANG_SM12X_W5A8_LAYERS.get()
+    if spec is None:
+        return -1
+    layer_id = int(match.group(1))
+    if spec.strip() and layer_id not in {
+        int(v) for v in spec.replace(" ", "").split(",") if v
+    }:
+        return -1
+    if not envs.SGLANG_SM12X_BF16_SRC.get():
+        logger.warning_once(
+            f"SGLANG_SM12X_W5A8_LAYERS selects MoE layer {layer_id}, but "
+            "SGLANG_SM12X_BF16_SRC is unset; the layer falls back to the served "
+            "checkpoint, so only a checkpoint that is already W5A8 can load it."
+        )
+        return -1
+    return layer_id
+
+
+def _discard_weight(*args, **kwargs) -> None:
+    """Weight loader that stores nothing: the requant path supplies the bytes."""
 
 
 class Mxfp5W5A8Config(QuantizationConfig):
@@ -187,6 +244,18 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
         if not layer.moe_runner_config.is_gated:
             raise NotImplementedError("the W5A8 kernels implement gated SwiGLU only.")
 
+        requant_id = _w5a8_requant_layer_id(self.prefix)
+        if requant_id >= 0:
+            # These four parameters are filled from SGLANG_SM12X_BF16_SRC after
+            # loading, so the loader must not touch them: a BF16 checkpoint
+            # would hand it gate_proj tensors that cannot fit a uint8 payload,
+            # and a W5A8 checkpoint's bytes would be overwritten anyway.
+            extra_weight_attrs = {
+                **extra_weight_attrs,
+                "weight_loader": _discard_weight,
+            }
+        layer._w5a8_requant_layer_id = requant_id
+
         self.hidden_size = hidden_size
         self.intermediate_size_per_partition = intermediate_size_per_partition
         hidden_packed = _packed_cols(hidden_size, "hidden_size")
@@ -251,6 +320,105 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
         set_weight_attrs(w2_scale, extra_weight_attrs)
         w2_scale.quant_method = "group"
 
+    def _requant_from_bf16(self, layer: torch.nn.Module, layer_id: int) -> None:
+        """Fill the packed payload and ue8m0 scales from a BF16 checkpoint.
+
+        ``SGLANG_SM12X_BF16_SRC`` names the directory; the served model path may
+        be anything (typically the low-bit checkpoint this layer would otherwise
+        load), so the experts are read straight from that directory rather than
+        from whatever the loader was given.  Requantizing from the served
+        low-bit weights would stack their error on top.
+
+        Each projection is quantized on its own, which is bit-identical to
+        quantizing the fused ``w13`` matrix: a 32-row scale block never straddles
+        the gate/up boundary (the intermediate size is a multiple of 32, checked
+        below) and no layout step permutes columns.
+        """
+        from safetensors import safe_open
+
+        src = envs.SGLANG_SM12X_BF16_SRC.get()
+        intermediate = self.intermediate_size_per_partition
+        if intermediate % _W5_BLOCK:
+            raise NotImplementedError(
+                "mxfp5_w5a8 requantization needs the intermediate size to be a "
+                f"multiple of {_W5_BLOCK} so gate and up rows never share a scale "
+                f"block (got {intermediate})."
+            )
+        index_path = os.path.join(src, "model.safetensors.index.json")
+        if not os.path.exists(index_path):
+            raise RuntimeError(
+                f"W5A8 layer {layer_id}: SGLANG_SM12X_BF16_SRC={src!r} has no "
+                "model.safetensors.index.json, so its experts cannot be read."
+            )
+        with open(index_path) as fh:
+            weight_map = json.load(fh)["weight_map"]
+        base = f"layers.{layer_id}.mlp.experts."
+        handles: Dict[str, Any] = {}
+        shards = contextlib.ExitStack()
+
+        def expert_slice(expert: int, proj: str, rows: int, cols: int) -> Any:
+            suffix = f"{base}{expert}.{proj}.weight"
+            # A suffix match alone also matches a draft model's
+            # mtp.layers.<same id>, which quantizes a different tensor.
+            key = next(
+                (
+                    k
+                    for k in weight_map
+                    if k.endswith(suffix) and not _DRAFT_MOE_PREFIX_RE.search(k)
+                ),
+                None,
+            )
+            if key is None:
+                raise RuntimeError(
+                    f"W5A8 layer {layer_id}: {src!r} declares no "
+                    f"{suffix}, so this layer cannot be quantized from it."
+                )
+            handle = handles.get(weight_map[key])
+            if handle is None:
+                handle = handles[weight_map[key]] = shards.enter_context(
+                    safe_open(
+                        os.path.join(src, weight_map[key]),
+                        framework="pt",
+                        device="cpu",
+                    )
+                )
+            tensor = handle.get_tensor(key)
+            if tuple(tensor.shape) != (rows, cols):
+                raise RuntimeError(
+                    f"W5A8 layer {layer_id}: {key} is {tuple(tensor.shape)}, "
+                    f"expected a per-expert {(rows, cols)} matrix."
+                )
+            if not tensor.is_floating_point():
+                raise RuntimeError(
+                    f"W5A8 layer {layer_id}: {key} is not a float tensor."
+                )
+            return tensor
+
+        try:
+            for e in range(layer.num_local_experts):
+                for half, proj in ((0, "gate_proj"), (1, "up_proj")):
+                    packed, scale = quantize_w5a8(
+                        expert_slice(e, proj, intermediate, self.hidden_size)
+                    )
+                    # w13 is [gate rows; up rows]; its scale grid is block-indexed.
+                    rows = slice(half * intermediate, (half + 1) * intermediate)
+                    scale_rows = slice(rows.start // _W5_BLOCK, rows.stop // _W5_BLOCK)
+                    layer.w13_weight.data[e, rows] = packed
+                    layer.w13_weight_scale_e8.data[e, scale_rows] = scale
+                packed, scale = quantize_w5a8(
+                    expert_slice(e, "down_proj", self.hidden_size, intermediate)
+                )
+                layer.w2_weight.data[e] = packed
+                layer.w2_weight_scale_e8.data[e] = scale
+        finally:
+            shards.close()
+        logger.info(
+            "mxfp5_w5a8 layer %d: quantized %d experts from %s",
+            layer_id,
+            layer.num_local_experts,
+            src,
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Fail on a payload that does not match the kernel contract.
 
@@ -260,6 +428,10 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
         updating ``hf_quant_config.json`` would otherwise reach the kernel as
         silently wrong bytes.
         """
+        requant_id = getattr(layer, "_w5a8_requant_layer_id", -1)
+        if requant_id >= 0:
+            self._requant_from_bf16(layer, requant_id)
+
         experts = layer.num_local_experts
         hidden = self.hidden_size
         intermediate = self.intermediate_size_per_partition

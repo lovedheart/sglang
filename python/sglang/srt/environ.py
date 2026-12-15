@@ -1757,12 +1757,22 @@ class Envs:
     SGLANG_SM12X_MXFP6_USE_MXFP8_ACT = EnvBool(False)
     # Comma-separated MoE layer ids to load as MXFP6-e2m3 (weight-only) under
     # --moe-runner-backend sm12x_nvfp4_bf16, replacing the packed NVFP4 path
-    # for those layers.  Requires SGLANG_SM12X_MXFP6_BF16_SRC.
+    # for those layers.  The list gates the feature: unset *or* empty selects
+    # no layer at all, so an id list is required.  Requires
+    # SGLANG_SM12X_BF16_SRC.
     SGLANG_SM12X_MXFP6_LAYERS = EnvStr(None)
+    # Same, for the W5A8 (E2M2 weights + e4m3 activations) arm: which layers
+    # --quantization mxfp5_w5a8 builds from BF16 on the fly.  Unset disables
+    # the arm; an empty value quantizes every MoE layer (unlike the MXFP6
+    # list above, which needs at least one id).  Requires SGLANG_SM12X_BF16_SRC.
+    SGLANG_SM12X_W5A8_LAYERS = EnvStr(None)
     # Directory of the original BF16 checkpoint (model.safetensors.index.json)
-    # the MXFP6 layers are quantized from; requantizing from the served NVFP4
-    # weights would stack its error on top.
-    SGLANG_SM12X_MXFP6_BF16_SRC = EnvStr(None)
+    # the SM12x MXFP6 and W5A8 layers are quantized from at load time;
+    # requantizing from the served low-bit weights would stack their error on
+    # top.  SGLANG_SM12X_MXFP6_BF16_SRC is the deprecated name of this knob.
+    SGLANG_SM12X_BF16_SRC = EnvStrWithAlias(
+        None, deprecated_name="SGLANG_SM12X_MXFP6_BF16_SRC"
+    )
     # MXFP4 W4A4 CuTe DSL arm (sm12x_mxfp4_w4a4_cute kernel) inside the
     # sm12x_mxfp4 runner: token counts >= this value route to the W4A4
     # fused kernel (BF16 x quantized to NVFP4 in-kernel, E8M0 word
