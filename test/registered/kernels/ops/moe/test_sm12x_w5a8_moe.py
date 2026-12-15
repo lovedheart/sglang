@@ -178,12 +178,18 @@ class TestDense:
 
 class TestGrouped:
     def test_cubin_wrappers_reject_strided_arguments(self):
-        """The cubin takes raw pointers and computes every address itself, so a
-        strided view is not an error inside it: it reads the wrong elements and
-        returns a plausible number, with no device-side assert and nothing wrong
-        looking in the output. The wrappers must refuse it rather than call
-        .contiguous() and silently copy a GiB weight slab. One case per argument,
-        each with the right shape and a stride the shape guard cannot see."""
+        """The cubin wrappers must refuse a strided view, naming the argument,
+        before they allocate.
+
+        The C++ binding already rejects a non-contiguous tensor it verifies
+        (jit/include/sgl_kernel/tensor.h: RuntimeCheck(view.is_contiguous())
+        whenever the binding declares no .with_strides()), so nothing is silently
+        misread here. What the Python guard buys: a ValueError naming the
+        argument, raised before the split-K pick, the workspace allocation and --
+        on the grouped path -- the Bp reshape, which copies a strided [E, N, 5K/8]
+        into a contiguous [E*N, 5K/8] and so is the one case the binding could
+        never have seen. One case per argument, each with the right shape and a
+        stride the shape guard cannot see."""
         k, n, rows = 256, 64, 16
         ok = {
             "A_u8": torch.zeros(rows, k, dtype=torch.uint8, device="cuda"),
@@ -202,9 +208,10 @@ class TestGrouped:
                 )
                 strided = wide[..., ::2]
             assert strided.shape == t.shape, name
-            assert not strided.is_contiguous(), (
-                f"{name}: a size-1 last dim is contiguous"
-            )
+            # Torch skips size-1 dims when computing contiguity, so the fixture
+            # needs extent >= 2 on the axis it slices; this asserts it really has
+            # a stride, else the guard below would pass vacuously.
+            assert not strided.is_contiguous(), f"{name}: fixture not strided"
             args = dict(ok)
             args[name] = strided
             with pytest.raises(ValueError, match=f"^{name} must be contiguous"):

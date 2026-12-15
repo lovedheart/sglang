@@ -128,26 +128,39 @@ def pick_dense_ks(tiles: int, k_blocks: int, device: torch.device) -> int:
     return cands[0] if cands else 1
 
 
-@debug_kernel_api
 def _require_flat(**tensors: torch.Tensor) -> None:
-    """Reject a strided tensor whose storage a cubin is about to index flat.
+    """Fail fast, in Python, on a strided tensor the cubin is about to index.
 
-    The kernels take raw pointers and compute every address themselves, so a
-    strided argument is not an error inside them: it reads (or writes) the wrong
-    elements and returns a plausible number, with no device-side assert and
-    nothing observable in the output. Refuse it rather than call .contiguous(),
-    which would silently copy -- the weight slabs are GiB, so a caller mistake
-    would turn into a memory blow-up instead of a traceback.
+    This is NOT the layer that catches the mistake: `TensorMatcher::m_verify_impl`
+    (jit/include/sgl_kernel/tensor.h, `RuntimeCheck(view.is_contiguous(), ...)`)
+    already rejects a non-contiguous argument whenever the binding declares no
+    `.with_strides()`, which is the case for every tensor here. Measured: calling
+    `_module().dense` / `.grouped` directly with strided operands raises
+    `InternalError: ... Tensor is not contiguous as expected`.
+
+    What this check adds, none of it numerical:
+      * it fires before the split-K pick, the workspace allocation and the
+        `Bp` reshape, and names the offending argument in a ValueError the
+        caller can read, instead of a C++ InternalError from inside the matcher;
+      * on the grouped path, `Bp` arrives as [E, N, 5K/8] and is reshaped to
+        [E*N, 5K/8] BEFORE the binding ever sees it, and reshape copies a
+        non-contiguous input -- correct values, but a silent GiB allocation and
+        copy on every layer call. This is the one case the binding could not
+        have caught.
+    It raises rather than calling .contiguous() so a caller mistake stays a
+    traceback instead of turning into a memory blow-up.
     """
     for name, t in tensors.items():
         if not t.is_contiguous():
             raise ValueError(
-                f"{name} must be contiguous: the cubin addresses it flat, so a "
-                f"strided view of {tuple(t.shape)} would compute from the wrong "
-                "elements instead of failing"
+                f"{name} must be contiguous: the cubin indexes it flat, so a "
+                f"strided view of {tuple(t.shape)} would read the wrong elements "
+                "(the binding rejects it too, but only after the allocations "
+                "below)"
             )
 
 
+@debug_kernel_api
 def w5a8_gemm(
     A_u8: torch.Tensor,
     Bp: torch.Tensor,
@@ -164,7 +177,9 @@ def w5a8_gemm(
     (16B-padded); a_s: fp32 [M,K/128]; w_e8: uint8 [N/32,K/32] ue8m0.
     WSP/CNT/KS optional: omitted -> :func:`pick_dense_ks` picks KS and a
     zeroed workspace is allocated (pass a cached pair for CUDA-graph use).
-    Every tensor must be contiguous (:func:`_require_flat`). Returns C.
+    Contiguity: the five tensors the cubin indexes are checked here
+    (:func:`_require_flat`); WSP/CNT are checked by the binding when KS>1.
+    Returns C.
     """
     _require_flat(A_u8=A_u8, Bp=Bp, C=C, a_s=a_s, w_e8=w_e8)
     m, k = A_u8.shape
@@ -204,8 +219,9 @@ def w5a8_moe_grouped(
     0xFFFFFFFF = spare tile (graph bucket) -> CTA exits. Grid is
     (len(MAP), N/32, KS). KS=1 is the measured rule for grouped launches
     (P2d: KS4 cost +37% on T600/E64); KS>1 needs a tiles_cap*(N/32)-sized
-    WSP/CNT (caller-owned for graph capture). Every tensor must be contiguous
-    (:func:`_require_flat`).
+    WSP/CNT (caller-owned for graph capture). Contiguity: the six tensors the
+    cubin indexes are checked here (:func:`_require_flat`); WSP/CNT are checked
+    by the binding when KS>1.
     """
     _require_flat(A_u8=A_u8, Bp=Bp, C=C, a_s=a_s, w_e8=w_e8, MAP=MAP)
     if KS == 1:
