@@ -764,6 +764,48 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             "the W5A8 arm did not read every expert through the shared source",
         )
 
+    def test_requant_payload_does_not_depend_on_thread_or_chunk_count(self):
+        """The requant loop batches experts and quantizes them on a pool, so the
+        payload must not depend on how that work is cut up. The reference is a
+        serial pass over the same fixture; the interesting settings are a chunk of
+        one expert (every result crosses the thread boundary alone) with four
+        threads, and a chunk larger than the layer.
+
+        Red if a result is written to the wrong expert or the halves are swapped,
+        both of which a chunk/threads re-split could introduce silently."""
+        from sglang.srt.layers.quantization import mxfp5_w5a8
+
+        payload_names = (
+            "w13_weight",
+            "w13_weight_scale_e8",
+            "w2_weight",
+            "w2_weight_scale_e8",
+        )
+        filled = {}
+        for chunk, threads in ((1, 1), (1, 3), (3, 4), (8, 1)):
+            with tempfile.TemporaryDirectory() as tmp:
+                self.src = tmp
+                self._write_bf16_ckpt(tmp)
+                method, layer = self._method(), self._layer()
+                self._create(method, layer)
+                with (
+                    envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                    envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                    patch.object(mxfp5_w5a8, "_REQUANT_CHUNK", chunk),
+                    patch.object(mxfp5_w5a8, "_REQUANT_THREADS", threads),
+                ):
+                    method.process_weights_after_loading(layer)
+                filled[(chunk, threads)] = [
+                    getattr(layer, name).data.clone() for name in payload_names
+                ]
+        reference = filled[(1, 1)]
+        for key, got in filled.items():
+            for want, name, data in zip(reference, payload_names, got):
+                self.assertTrue(
+                    torch.equal(want, data),
+                    f"payload {name} changed at chunk/threads={key}",
+                )
+
     def test_requant_reports_a_stacked_source_with_too_few_experts(self):
         """A stacked source shorter than the layer must be named, not raised as a
         bare IndexError out of the slice."""
