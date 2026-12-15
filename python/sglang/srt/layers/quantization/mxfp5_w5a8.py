@@ -335,6 +335,27 @@ def _discard_weight(*args, **kwargs) -> None:
     """Weight loader that stores nothing: the requant path supplies the bytes."""
 
 
+# The checkpoint tensors (module-relative names) whose payload an armed layer
+# never reads, because the arm supplies its experts from SGLANG_SM12X_BF16_SRC
+# (or baked sidecars). ``DefaultModelLoader._get_all_weights`` reads a module's
+# ``_sm12x_discarded_weight_names`` attribute and skips the safetensors
+# ``get_tensor`` of ``<module fqn>.<name>`` outright, which is a real I/O save
+# on mmap: an armed layer's NVFP4 payload would otherwise be read and dropped.
+# Name-level skipping stays safe for names an arm's checkpoint does not carry
+# (nothing yields them) because a skipped name can only have mapped into this
+# layer's discarded parameters.
+SM12X_DISCARDED_WEIGHT_NAMES = (
+    "w13_weight",
+    "w13_weight_scale",
+    "w13_weight_scale_2",
+    "w13_input_scale",
+    "w2_weight",
+    "w2_weight_scale",
+    "w2_weight_scale_2",
+    "w2_input_scale",
+)
+
+
 class Mxfp5W5A8Config(QuantizationConfig):
     """Checkpoint contract for the fork's SM12x W5A8 fused MoE kernels."""
 
@@ -485,6 +506,9 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
                 **extra_weight_attrs,
                 "weight_loader": _discard_weight,
             }
+            # Also keep the bytes off the disk read path (see
+            # SM12X_DISCARDED_WEIGHT_NAMES).
+            layer._sm12x_discarded_weight_names = SM12X_DISCARDED_WEIGHT_NAMES
         layer._w5a8_requant_layer_id = requant_id
 
         self.hidden_size = hidden_size

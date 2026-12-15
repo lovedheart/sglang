@@ -2888,6 +2888,46 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         loaded_buffers.add(name)
         return True
 
+    @staticmethod
+    def _sm12x_expert_skip_names(mod_name: str, num_experts: int) -> Set[str]:
+        """Checkpoint names of one armed experts module's discarded tensors.
+
+        This checkpoint family stores experts per expert and per projection
+        (``...layers.L.mlp.experts.E.gate_proj.weight`` ...), so the discard
+        names expand over every expert slot; the fused shared expert lives in
+        slot ``num_experts`` and is consumed, so it is never named here.
+        ``load_weights`` maps ``model.language_model.`` onto ``model.`` for
+        the parameter lookup, so the reverse mapping gives the checkpoint
+        namespace the weight iterator actually yields.
+        """
+        if re.search(r"layers\.(\d+)\.", mod_name) is None:
+            return set()
+        if mod_name.startswith("model.layers."):
+            mod_name = "model.language_model." + mod_name[len("model.") :]
+        return {
+            f"{mod_name}.{e}.{proj}.{suffix}"
+            for e in range(num_experts)
+            for proj in ("gate_proj", "up_proj", "down_proj")
+            for suffix in (
+                "weight",
+                "weight_scale",
+                "weight_scale_2",
+                "input_scale",
+            )
+        }
+
+    def sm12x_discarded_checkpoint_names(self) -> Set[str]:
+        """Checkpoint tensors an armed SM12x layer discards, read by
+        ``DefaultModelLoader`` to keep their bytes off the disk read; the
+        experts module carries ``_sm12x_discarded_weight_names`` (set by the
+        W5A8/MXFP6 arm's ``create_weights``) exactly when its served-format
+        payload is requantized from ``SGLANG_SM12X_BF16_SRC`` instead."""
+        names: Set[str] = set()
+        for mod_name, mod in self.named_modules():
+            if getattr(mod, "_sm12x_discarded_weight_names", None):
+                names |= self._sm12x_expert_skip_names(mod_name, mod.num_local_experts)
+        return names
+
     def load_weights(self, weights: Iterable[Tuple[str, torch.Tensor]]):
         stacked_params_mapping = [
             ("qkv_proj", "q_proj", "q"),

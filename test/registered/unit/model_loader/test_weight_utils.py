@@ -41,6 +41,72 @@ def _touch(folder, name):
     return path
 
 
+class TestSafetensorsSkipNames(CustomTestCase):
+    """``skip_names`` keeps armed-SM12x-arm payload off the read path."""
+
+    def _write_shard(self, folder):
+        path = os.path.join(folder, "model-00001-of-00001.safetensors")
+        safetensors.torch.save_file(
+            {
+                "model.layers.0.mlp.experts.w13_weight": torch.ones(2, 2),
+                "model.layers.0.input_layernorm.weight": torch.zeros(2),
+            },
+            path,
+        )
+        return path
+
+    def _assert_skips(self, iterator, path):
+        names = {
+            name
+            for name, _ in iterator(
+                [path], skip_names={"model.layers.0.mlp.experts.w13_weight"}
+            )
+        }
+        self.assertEqual(names, {"model.layers.0.input_layernorm.weight"})
+        both = {name for name, _ in iterator([path])}
+        self.assertEqual(len(both), 2)
+
+    def test_single_thread_mmap_and_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_shard(tmp)
+            self._assert_skips(
+                lambda files, **kw: weight_utils.safetensors_weights_iterator(
+                    files, disable_mmap=False, **kw
+                ),
+                path,
+            )
+            self._assert_skips(
+                lambda files, **kw: weight_utils.safetensors_weights_iterator(
+                    files, disable_mmap=True, **kw
+                ),
+                path,
+            )
+
+    def test_multithread_mmap_and_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_shard(tmp)
+            for disable_mmap in (False, True):
+                self._assert_skips(
+                    lambda files, **kw: (
+                        weight_utils.buffered_multi_thread_safetensors_weights_iterator(
+                            files, max_workers=1, disable_mmap=disable_mmap, **kw
+                        )
+                    ),
+                    path,
+                )
+
+    def test_unknown_skip_name_is_harmless(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = self._write_shard(tmp)
+            names = {
+                name
+                for name, _ in weight_utils.safetensors_weights_iterator(
+                    [path], skip_names={"does.not.exist"}
+                )
+            }
+            self.assertEqual(len(names), 2)
+
+
 class TestFilterSafetensorsFilesByWeightName(CustomTestCase):
     def test_keeps_mixed_shards_and_preserves_order_and_values(self):
         with tempfile.TemporaryDirectory() as folder:

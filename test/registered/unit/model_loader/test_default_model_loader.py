@@ -171,6 +171,79 @@ class TestDefaultCheckpointSelection(CustomTestCase):
             self.assertEqual(resolved[0].weight_files, (path,))
 
 
+class TestSm12xDiscardedWeightNames(CustomTestCase):
+    """The loader-side collector of the SM12x arms' read-skip marks."""
+
+    def test_collects_marks_from_named_modules(self):
+        model = torch.nn.Module()
+        model.model = torch.nn.Module()
+        model.model.layers = torch.nn.ModuleList([torch.nn.Module(), torch.nn.Module()])
+        for i in (0, 1):
+            model.model.layers[i].mlp = torch.nn.Module()
+            model.model.layers[i].mlp.experts = torch.nn.Module()
+        model.model.layers[0].mlp.experts._sm12x_discarded_weight_names = (
+            "w13_weight",
+            "w2_weight",
+        )
+        self.assertEqual(
+            loader_mod._sm12x_discarded_weight_names(model),
+            {
+                "model.layers.0.mlp.experts.w13_weight",
+                "model.layers.0.mlp.experts.w2_weight",
+            },
+        )
+
+    def test_unmarked_model_gets_no_skip_set(self):
+        self.assertIsNone(loader_mod._sm12x_discarded_weight_names(torch.nn.Module()))
+
+    def test_get_all_weights_never_yields_marked_tensors(self):
+        """Wires the collector to the iterator: a tensor named by a marked
+        module must not even be materialized, while every other tensor of the
+        same shard still arrives."""
+        with tempfile.TemporaryDirectory() as tmp:
+            safetensors.torch.save_file(
+                {
+                    "model.layers.0.mlp.experts.w13_weight": torch.ones(2),
+                    "model.layers.0.mlp.experts.w2_weight_scale": torch.ones(2),
+                    "model.layers.0.input_layernorm.weight": torch.ones(2),
+                },
+                os.path.join(tmp, "model.safetensors"),
+            )
+            model = torch.nn.Module()
+            model.model = torch.nn.Module()
+            model.model.layers = torch.nn.ModuleList([torch.nn.Module()])
+            model.model.layers[0].mlp = torch.nn.Module()
+            model.model.layers[0].mlp.experts = torch.nn.Module()
+            model.model.layers[0].mlp.experts._sm12x_discarded_weight_names = (
+                "w13_weight",
+                "w2_weight_scale",
+            )
+            loader = DefaultModelLoader(
+                LoadConfig(
+                    load_format="safetensors",
+                    model_loader_extra_config={"enable_multithread_load": False},
+                )
+            )
+            config = SimpleNamespace(
+                model_path=tmp, revision=None, hf_config=SimpleNamespace()
+            )
+            with (
+                patch.object(loader_mod, "get_server_args", return_value=None),
+                patch.object(
+                    loader_mod,
+                    "get_model",
+                    return_value=SimpleNamespace(
+                        weight_loader_disable_mmap=False,
+                        weight_loader_prefetch_checkpoints=False,
+                        weight_loader_prefetch_num_threads=1,
+                        weight_loader_drop_cache_after_load=False,
+                    ),
+                ),
+            ):
+                loaded = dict(loader._get_all_weights(config, model))
+        self.assertEqual(set(loaded), {"model.layers.0.input_layernorm.weight"})
+
+
 class TestDefaultModelLoader(CustomTestCase):
     def test_mistral_honors_index_opt_out(self):
         """safetensors_index_file=None must skip the consolidated index too."""

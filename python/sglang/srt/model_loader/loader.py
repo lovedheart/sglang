@@ -35,6 +35,7 @@ from typing import (
     List,
     Optional,
     Protocol,
+    Set,
     Tuple,
     cast,
     runtime_checkable,
@@ -180,6 +181,37 @@ def device_loading_context(module: torch.nn.Module, target_device: torch.device)
 # cache) keys on the files this start read, wherever they were found (a hub cache,
 # --download-dir, ModelScope).
 _checkpoint_files: Dict[Tuple[str, Optional[str]], Tuple[str, Tuple[str, ...]]] = {}
+
+
+def _sm12x_discarded_weight_names(model: nn.Module) -> Optional[Set[str]]:
+    """Full checkpoint tensor names that no parameter of ``model`` will consume.
+
+    An armed SM12x MoE layer (``SGLANG_SM12X_MXFP5_LAYERS`` /
+    ``SGLANG_SM12X_MXFP6_LAYERS``) marks its experts module with
+    ``_sm12x_discarded_weight_names`` (the module-relative checkpoint names,
+    see ``mxfp5_w5a8.SM12X_DISCARDED_WEIGHT_NAMES``) because its served-format
+    payload is discarded in favour of a requantization from
+    ``SGLANG_SM12X_BF16_SRC``. Collecting them lets the safetensors iterators
+    skip the ``get_tensor`` call entirely -- an I/O save, since those bytes
+    are read only to be dropped. ``None`` when no layer is armed, so models
+    without an SM12x arm take the unchanged path.
+    """
+    names: Set[str] = set()
+    named_modules = getattr(model, "named_modules", None)
+    if named_modules is None:
+        # Loader tests and stub models may not be real nn.Modules.
+        return None
+    for qualified_name, module in named_modules():
+        suffixes = getattr(module, "_sm12x_discarded_weight_names", None)
+        if suffixes:
+            names.update(f"{qualified_name}.{name}" for name in suffixes)
+    hook = getattr(model, "sm12x_discarded_checkpoint_names", None)
+    if hook is not None:
+        # Models whose checkpoints do not use the stacked ``w13_weight``
+        # naming (qwen4_exp stores experts per expert, under a remapped
+        # prefix) expand the discard list themselves, in checkpoint space.
+        names.update(hook())
+    return names or None
 
 
 def loaded_checkpoint_files(
@@ -732,8 +764,14 @@ class DefaultModelLoader(BaseModelLoader):
         resolved_source: Optional[ResolvedSource] = None,
         startup_prefetch_started: bool = False,
         startup_prefetch_active: bool = False,
+        skip_names: Optional[Set[str]] = None,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-        """Get an iterator for the model weights based on the load format."""
+        """Get an iterator for the model weights based on the load format.
+
+        ``skip_names`` (see ``_sm12x_discarded_weight_names``) names checkpoint
+        tensors whose values no parameter will consume; the safetensors
+        iterators below do not materialize them. Other load formats ignore it.
+        """
         extra_config = self.load_config.model_loader_extra_config
         use_multithread = extra_config.get("enable_multithread_load", True)
 
@@ -840,6 +878,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
                     max_inflight_bytes=extra_config.get("max_inflight_bytes"),
+                    skip_names=skip_names,
                 )
             else:
                 if "max_inflight_bytes" in extra_config:
@@ -853,6 +892,7 @@ class DefaultModelLoader(BaseModelLoader):
                     prefetch=start_iterator_prefetch,
                     prefetch_num_threads=prefetch_num_threads,
                     drop_cache_after_load=weight_loader_drop_cache_after_load,
+                    skip_names=skip_names,
                 )
 
         else:
@@ -904,15 +944,28 @@ class DefaultModelLoader(BaseModelLoader):
         model_config: ModelConfig,
         model: nn.Module,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
+        skip_names = _sm12x_discarded_weight_names(model)
+        if skip_names:
+            logger.info(
+                "Skipping the disk read of %d checkpoint tensors (%d armed SM12x "
+                "expert payload names): the W5A8/MXFP6 arms requantize those "
+                "layers from SGLANG_SM12X_BF16_SRC instead.",
+                len(skip_names),
+                sum(
+                    1
+                    for _, m in model.named_modules()
+                    if getattr(m, "_sm12x_discarded_weight_names", None)
+                ),
+            )
 
         primary_weights = DefaultModelLoader.Source.init_new(model_config, model)
-        yield from self._get_weights_iterator(primary_weights)
+        yield from self._get_weights_iterator(primary_weights, skip_names=skip_names)
 
         secondary_weights = cast(
             Iterable[DefaultModelLoader.Source], getattr(model, "secondary_weights", ())
         )
         for source in secondary_weights:
-            yield from self._get_weights_iterator(source)
+            yield from self._get_weights_iterator(source, skip_names=skip_names)
 
     def resolve_model_weights(
         self,

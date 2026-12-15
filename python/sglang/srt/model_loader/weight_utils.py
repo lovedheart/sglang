@@ -21,6 +21,7 @@ import threading
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
+    AbstractSet,
     Callable,
     Dict,
     Generator,
@@ -1381,8 +1382,15 @@ def safetensors_weights_iterator(
     prefetch: bool = False,
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
+    skip_names: Optional[AbstractSet[str]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-    """Iterate over the weights in the model safetensor files."""
+    """Iterate over the weights in the model safetensor files.
+
+    ``skip_names`` are full checkpoint tensor names whose values are never
+    yielded; on the mmap path their bytes are not even read. With
+    ``disable_mmap`` the whole shard must deserialize to unpack any tensor,
+    so skipped names are dropped right after loading instead (peak RAM only).
+    """
     enable_tqdm = (
         not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
     )
@@ -1404,10 +1412,15 @@ def safetensors_weights_iterator(
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
                 for name in sorted(result.keys()):
+                    if skip_names and name in skip_names:
+                        del result[name]
+                        continue
                     yield name, result[name]
         else:
             with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
                 for name in f.keys():
+                    if skip_names and name in skip_names:
+                        continue
                     yield name, f.get_tensor(name)
         if drop_cache_after_load:
             _drop_file_cache_after_load(st_file)
@@ -1612,8 +1625,14 @@ def buffered_multi_thread_safetensors_weights_iterator(
     prefetch_num_threads: int = 4,
     drop_cache_after_load: bool = False,
     max_inflight_bytes: Optional[int] = None,
+    skip_names: Optional[AbstractSet[str]] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """Multi-threaded safetensor loader with bounded memory via a sliding window.
+
+    ``skip_names`` are full checkpoint tensor names whose values are never
+    yielded; on the mmap path their bytes are not even read. With
+    ``disable_mmap`` the whole shard must deserialize to unpack any tensor,
+    so skipped names are dropped right after loading instead (peak RAM only).
 
     At most (max_workers + 1) shard files are in-flight at any time:
     max_workers loading concurrently + 1 prefetched and ready to yield.
@@ -1637,10 +1656,15 @@ def buffered_multi_thread_safetensors_weights_iterator(
         if disable_mmap:
             with open(st_file, "rb") as f:
                 result = safetensors.torch.load(f.read())
-        else:
-            with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
-                result = {k: f.get_tensor(k) for k in f.keys()}
-        return result
+            if skip_names:
+                result = {k: v for k, v in result.items() if k not in skip_names}
+            return result
+        with safetensors.safe_open(st_file, framework="pt", device="cpu") as f:
+            return {
+                k: f.get_tensor(k)
+                for k in f.keys()
+                if not (skip_names and k in skip_names)
+            }
 
     # Sliding window: max_workers loading + 1 prefetched.
     buffer_size = max_workers + 1

@@ -30,6 +30,7 @@ from sglang.srt.layers.quantization import (
     get_quantization_config,
 )
 from sglang.srt.layers.quantization.mxfp5_w5a8 import (
+    SM12X_DISCARDED_WEIGHT_NAMES,
     Mxfp5W5A8Config,
     Mxfp5W5A8MoEMethod,
     _discard_weight,
@@ -378,6 +379,35 @@ class TestMxfp5W5A8Requant(CustomTestCase):
 
     def _layer(self):
         return self._Layer(self.EXPERTS)
+
+    def test_armed_layer_marks_the_checkpoint_names_it_discards(self):
+        """DefaultModelLoader skips the safetensors read of a module's
+        ``_sm12x_discarded_weight_names``; the mark must appear exactly when
+        the requant arm is active, or the read is skipped for a layer whose
+        checkpoint payload is actually needed."""
+        armed, armed_layer = self._method(), self._layer()
+        self.src = "unused-source"  # the gate only needs the source to be named
+        self._create(armed, armed_layer)
+        self.assertEqual(
+            armed_layer._sm12x_discarded_weight_names,
+            SM12X_DISCARDED_WEIGHT_NAMES,
+        )
+
+        unarmed, unarmed_layer = self._method(), self._layer()
+        with (
+            envs.SGLANG_SM12X_MXFP5_LAYERS.override(None),
+            envs.SGLANG_SM12X_BF16_SRC.override(None),
+        ):
+            unarmed.create_weights(
+                layer=unarmed_layer,
+                num_experts=self.EXPERTS,
+                hidden_size=self.HIDDEN,
+                intermediate_size_per_partition=self.INTERMEDIATE,
+                params_dtype=torch.bfloat16,
+                weight_loader=self.forbidden_loader,
+                moe_intermediate_size=self.INTERMEDIATE,
+            )
+        self.assertFalse(hasattr(unarmed_layer, "_sm12x_discarded_weight_names"))
 
     def test_ties_take_the_smaller_magnitude(self):
         # A tie sits between two grid values; the producer keeps the smaller

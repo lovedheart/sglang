@@ -3062,6 +3062,15 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             def weight_loader(*args, **kwargs):
                 return None
 
+            from sglang.srt.layers.quantization.mxfp5_w5a8 import (
+                SM12X_DISCARDED_WEIGHT_NAMES,
+            )
+
+            # Keep the dropped payload off the disk read path too; the baked
+            # sidecars are read by ``_maybe_attach_sm12x_mxfp6`` through their
+            # own ``ExpertSource``, not this iterator, so they are unaffected.
+            layer._sm12x_discarded_weight_names = SM12X_DISCARDED_WEIGHT_NAMES
+
         moe_runner_backend = self._moe_runner_backend
         if moe_runner_backend.is_flashinfer_megamoe():
             from sglang.srt.layers.moe.flashinfer_megamoe import (
