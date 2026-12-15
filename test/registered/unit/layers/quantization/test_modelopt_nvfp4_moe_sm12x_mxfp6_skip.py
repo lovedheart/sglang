@@ -150,6 +150,25 @@ class _FakeSrcFile:
         return _Slice()
 
 
+class _MarkedSrcFile(_FakeSrcFile):
+    """_FakeSrcFile that stamps a slice 1.0 when its key comes from a draft
+    subtree, so a test can see which key the attach actually read."""
+
+    def get_slice(self, key):
+        shape = (
+            (2 * INTERMEDIATE, HIDDEN)
+            if "gate_up_proj" in key
+            else (HIDDEN, INTERMEDIATE)
+        )
+        marker = 1.0 if "mtp." in key else 0.0
+
+        class _Slice:
+            def __getitem__(_self, e):
+                return torch.full(shape, marker, dtype=torch.bfloat16)
+
+        return _Slice()
+
+
 class TestSm12xMxfp6PayloadSkip(CustomTestCase):
     def _tagged_layer(self, **tags):
         method = _make_method(**tags)
@@ -282,6 +301,54 @@ class TestSm12xMxfp6PayloadSkip(CustomTestCase):
             [(2 * INTERMEDIATE, HIDDEN)] * NUM_EXPERTS
             + [(HIDDEN, INTERMEDIATE)] * NUM_EXPERTS,
         )
+
+    def _env_attach(self, src, index, src_file):
+        """Run the env arm's post-load requant against a fake BF16 source;
+        returns the first element of every expert tensor it quantized."""
+        method = _make_method(mxfp6_env_layer_id=ENV_LAYER_ID)
+        layer = _create_layer(method)
+        seen = []
+
+        def fake_quantize(w):
+            seen.append(float(w[0, 0]))
+            rows, cols = w.shape
+            return [torch.zeros(rows, cols)], torch.zeros(rows, cols // 32)
+
+        with open(f"{src}/model.safetensors.index.json", "w") as fh:
+            json.dump({"weight_map": index}, fh)
+        with (
+            envs.SGLANG_SM12X_BF16_SRC.override(src),
+            mock.patch("safetensors.safe_open", return_value=src_file),
+            mock.patch.object(
+                sm12x_mxfp6_moe, "quantize_mxfp6", side_effect=fake_quantize
+            ),
+        ):
+            self.assertTrue(method._maybe_attach_sm12x_mxfp6(layer))
+        return seen
+
+    def test_env_attach_never_reads_draft_layer_keys(self):
+        """mtp.layers.<same id> holds a different tensor, so the target
+        model's key must win even when the draft one comes first."""
+        index = {}
+        for suffix in ("gate_up_proj", "down_proj"):
+            index[f"mtp.layers.{ENV_LAYER_ID}.mlp.experts.{suffix}"] = "s.safetensors"
+            index[f"model.layers.{ENV_LAYER_ID}.mlp.experts.{suffix}"] = "s.safetensors"
+        with tempfile.TemporaryDirectory() as src:
+            seen = self._env_attach(src, index, _MarkedSrcFile())
+        self.assertEqual(len(seen), 2 * NUM_EXPERTS)
+        self.assertEqual(set(seen), {0.0}, "the attach read a draft subtree tensor")
+
+    def test_env_attach_reports_a_missing_source_key(self):
+        """Only the draft's tensors exist: name the missing key instead of
+        letting next() raise StopIteration."""
+        index = {
+            f"mtp.layers.{ENV_LAYER_ID}.mlp.experts.{suffix}": "s.safetensors"
+            for suffix in ("gate_up_proj", "down_proj")
+        }
+        with tempfile.TemporaryDirectory() as src:
+            with self.assertRaises(RuntimeError) as ctx:
+                self._env_attach(src, index, _FakeSrcFile())
+        self.assertIn(f"layers.{ENV_LAYER_ID}", str(ctx.exception))
 
 
 if __name__ == "__main__":

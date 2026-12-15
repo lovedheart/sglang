@@ -893,6 +893,22 @@ def _is_draft_moe_prefix(prefix: str) -> bool:
     return bool(_DRAFT_MOE_PREFIX_RE.search(prefix))
 
 
+def _expert_weight_key(weight_map: Dict[str, Any], layer_id: int, suffix: str):
+    """The key ``weight_map`` holds for the target model's MoE layer
+    ``layer_id``, or None. ``suffix`` is the checkpoint tail after
+    ``layers.<id>.mlp.experts.``. A bare suffix match also matches a draft
+    model's ``mtp.layers.<same id>``, which holds a different tensor."""
+    base = f"layers.{layer_id}.mlp.experts.{suffix}"
+    return next(
+        (
+            k
+            for k in weight_map
+            if k.endswith(base) and not _DRAFT_MOE_PREFIX_RE.search(k)
+        ),
+        None,
+    )
+
+
 def _mxfp6_env_tag(method, prefix: str) -> None:
     """Tag a W4A16/NVFP4 MoE method to be requantized to MXFP6 from
     ``SGLANG_SM12X_BF16_SRC`` at load time when its layer id is listed
@@ -3324,7 +3340,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             return self._mxfp6_packed_shape(layer, which)
 
         def _load(suffix: str):
-            key = next((k for k in weight_map if k.endswith(base + suffix)), None)
+            key = _expert_weight_key(weight_map, layer_id, suffix)
             if key is None:
                 raise RuntimeError(
                     f"MXFP6 layer {layer_id}: {base + suffix} declared by "
@@ -3414,9 +3430,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
             index = json.load(fh)["weight_map"]
 
         def _quant(suffix: str, rows: int, cols: int):
-            key = next(
-                k for k in index if k.endswith(f"layers.{env_id}.mlp.experts.{suffix}")
-            )
+            key = _expert_weight_key(index, env_id, suffix)
+            if key is None:
+                raise RuntimeError(
+                    f"MXFP6 layer {env_id}: {src!r} declares no "
+                    f"layers.{env_id}.mlp.experts.{suffix}, so this layer cannot "
+                    "be quantized from it."
+                )
             planes: list[list[torch.Tensor]] = []
             scales: list[torch.Tensor] = []
             path = index[key]
