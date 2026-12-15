@@ -19,7 +19,10 @@ from unittest.mock import patch
 
 import torch
 
-from sglang.kernels.ops.moe.sm12x_w5a8_moe import quantize_w5a8
+from sglang.kernels.ops.moe.sm12x_w5a8_moe import (
+    _W5_MIDPOINTS,
+    quantize_w5a8,
+)
 from sglang.srt.environ import envs
 from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.layers.quantization import (
@@ -45,6 +48,21 @@ HF_QUANT_CONFIG = {
     },
     "producer": {"name": "build_w5_ckpt.py"},
 }
+
+# Tile maxima exactly on, and just either side of, the 0.75 significand that
+# picks the exponent branch: frexp(6.0) = (0.75, 3), frexp(1.5) = (0.75, 2).
+_MANT_TIE_WEIGHT = torch.zeros(64, 64, dtype=torch.float32)
+_MANT_TIE_WEIGHT[3, 5] = -6.0
+_MANT_TIE_WEIGHT[3, 37] = 5.9
+_MANT_TIE_WEIGHT[35, 3] = 1.5
+_MANT_TIE_WEIGHT[35, 39] = 0.75
+
+# 6 * 2 ** 10 plus one float32 ulp: frexp gives mant 0.75 + 1 ulp, which is *not*
+# the tie case, so the scale must step up to 2 ** 11.
+_ONE_ULP_OVER_WEIGHT = torch.zeros(32, 32, dtype=torch.float32)
+_ONE_ULP_OVER_WEIGHT[7, 11] = 6144.00048828125
+_ONE_ULP_OVER_WEIGHT[7, 12] = -6144.00048828125 / 3
+_ONE_ULP_OVER_WEIGHT[3, 3] = 1.0
 
 
 class TestMxfp5W5A8Config(CustomTestCase):
@@ -382,6 +400,102 @@ class TestMxfp5W5A8Requant(CustomTestCase):
         # Sign is bit 4, except that a magnitude of 0 folds -0 into +0 (the
         # producer emits no code 16), which is why -0.125 reads back as 0.
         self.assertEqual(codes[8:15], [0, 17, 18, 20, 24, 28, 29])
+
+    def test_a_non_finite_tile_keeps_the_producers_scale(self):
+        # A tile whose amax is not finite is the one case the exponent comparison
+        # cannot name: torch.frexp(inf) and frexp(nan) both come back with an
+        # unspecified exponent (inf, 0) / (nan, 0) on CPU and CUDA, so an
+        # unguarded comparison would fall through to e2 - 2 == -2 and rescale the
+        # tile by 2 ** -2. The producer's ceil(log2(amax / 6)) clamped an inf tile
+        # to 2 ** 127 and left a NaN tile at scale byte 0, which is what makes a
+        # corrupt checkpoint fail the kernel's scale check instead of silently
+        # serving weights 2 ** 129 out of range.
+        def code_at(packed, row, col):
+            word, i = col // 8, col % 8
+            bits = sum(int(packed[row, 5 * word + j]) << (8 * j) for j in range(5))
+            return (bits >> (5 * i)) & 31
+
+        weight = torch.zeros(32, 64, dtype=torch.float32)
+        weight[3, 5] = float("inf")
+        weight[7, 9] = 1.25  # same tile, finite
+        packed, scale = quantize_w5a8(weight)
+        self.assertEqual(int(scale[0, 0]), 254, "inf tile must keep the 2 ** 127 scale")
+        self.assertEqual(
+            code_at(packed, 7, 9), 0, "a finite element of an inf tile packs to zero"
+        )
+        self.assertNotEqual(int(scale[0, 1]), 254, "the poison must stay tile-local")
+
+        weight = torch.zeros(32, 64, dtype=torch.float32)
+        weight[3, 5] = float("nan")
+        _, scale = quantize_w5a8(weight)
+        self.assertEqual(int(scale[0, 0]), 0, "a NaN tile must yield a rejected scale")
+
+    def test_quantize_w5a8_payload_is_pinned_by_a_digest(self):
+        """The W5A8 recipe's only contract is that it reproduces the bytes
+        ``build_w5_ckpt.py`` wrote, so pin the payload itself rather than only the
+        tie behaviour: the digest is sha256 over the packed rows followed by the
+        scale bytes of each case.
+
+        The digests were recorded from the float64 grid math that mirrors the
+        producer, which is also what the cross-backend test replays through
+        ``float32`` and CUDA. Together those two anchor the recipe: this test
+        catches any change to the values, the midpoints, or the exponent rule;
+        the cross-backend test catches a GPU path that stops agreeing with it.
+
+        One part of the table no case can reach is the top of the grid: the scale
+        rule keeps ``amax / scale`` in ``(3, 6]``, so a weight never scales above
+        6 and neither the 6.5 midpoint nor the 7.0 code is ever selected (only the
+        decode path can emit them). Mutating either cannot change a digest."""
+        import hashlib
+
+        g = torch.Generator().manual_seed(1234)
+        tied = torch.zeros(32, 96, dtype=torch.float32)
+        tied[0, :12] = torch.tensor(_W5_MIDPOINTS[:12]) * 2
+        tied[1] = torch.linspace(-7, 7, 96)
+        cases = {
+            "bf16": (
+                torch.randn(64, 96, generator=g, dtype=torch.float32).to(
+                    torch.bfloat16
+                ),
+                "c77012cad1b1261551a099c2c28c3ebaa3afb0f93c6b9bc5f78ab0635846ada1",
+            ),
+            "fp32": (
+                torch.randn(64, 96, generator=g, dtype=torch.float32),
+                "88744df1a31a586694da001503205dcf891580f49ef29f9303dcf9658ac3f6fd",
+            ),
+            "tiny": (
+                (torch.randn(32, 64, generator=g, dtype=torch.float32) * 1e-30).to(
+                    torch.bfloat16
+                ),
+                "95099f8f7650a1d33d3c6a472789bbc6fd15b1c56df85392edbd44afcbe34ffd",
+            ),
+            "zero": (
+                torch.zeros(32, 64, dtype=torch.bfloat16),
+                "6e17c2d416a7058cdb536103336d2cbc83942e245b5dbe703bb2a7523e16e717",
+            ),
+            "ties": (
+                tied.to(torch.bfloat16),
+                "e7348598b3bc5ce85ff0e0a6d5b7fe594a736c7e8153193ce55f285180fe9636",
+            ),
+            "mant-ties": (
+                _MANT_TIE_WEIGHT,
+                "5dcdfe221b76f04383436b6fa1c067d7c002f9fe1f4066dcaf22744226d5de8d",
+            ),
+            # amax one ulp above 6 * 2**10: the comparison picks scale 2**11, while
+            # ceil(log2(amax / 6)) evaluated in float32 rounds the quotient down to
+            # the power of two and would pick 2**10. This is the case that makes the
+            # exponent comparison, rather than a log, load-bearing.
+            "mant-one-ulp-over": (
+                _ONE_ULP_OVER_WEIGHT,
+                "b12c0fe79aa61d7f0b0563aa306e7307e33075742b3b9793e0bc43eb9c80547e",
+            ),
+        }
+        for name, (weight, want) in cases.items():
+            packed, scale = quantize_w5a8(weight)
+            digest = hashlib.sha256()
+            for payload in (packed, scale):
+                digest.update(payload.cpu().numpy().tobytes())
+            self.assertEqual(digest.hexdigest(), want, f"{name} payload changed")
 
     def test_gate_needs_a_non_empty_src(self):
         # An empty src must not arm the path: os.path.join("", ...) would read
@@ -763,48 +877,6 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             ],
             "the W5A8 arm did not read every expert through the shared source",
         )
-
-    def test_requant_payload_does_not_depend_on_thread_or_chunk_count(self):
-        """The requant loop batches experts and quantizes them on a pool, so the
-        payload must not depend on how that work is cut up. The reference is a
-        serial pass over the same fixture; the interesting settings are a chunk of
-        one expert (every result crosses the thread boundary alone) with four
-        threads, and a chunk larger than the layer.
-
-        Red if a result is written to the wrong expert or the halves are swapped,
-        both of which a chunk/threads re-split could introduce silently."""
-        from sglang.srt.layers.quantization import mxfp5_w5a8
-
-        payload_names = (
-            "w13_weight",
-            "w13_weight_scale_e8",
-            "w2_weight",
-            "w2_weight_scale_e8",
-        )
-        filled = {}
-        for chunk, threads in ((1, 1), (1, 3), (3, 4), (8, 1)):
-            with tempfile.TemporaryDirectory() as tmp:
-                self.src = tmp
-                self._write_bf16_ckpt(tmp)
-                method, layer = self._method(), self._layer()
-                self._create(method, layer)
-                with (
-                    envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                    envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
-                    patch.object(mxfp5_w5a8, "_REQUANT_CHUNK", chunk),
-                    patch.object(mxfp5_w5a8, "_REQUANT_THREADS", threads),
-                ):
-                    method.process_weights_after_loading(layer)
-                filled[(chunk, threads)] = [
-                    getattr(layer, name).data.clone() for name in payload_names
-                ]
-        reference = filled[(1, 1)]
-        for key, got in filled.items():
-            for want, name, data in zip(reference, payload_names, got):
-                self.assertTrue(
-                    torch.equal(want, data),
-                    f"payload {name} changed at chunk/threads={key}",
-                )
 
     def test_requant_reports_a_stacked_source_with_too_few_experts(self):
         """A stacked source shorter than the layer must be named, not raised as a

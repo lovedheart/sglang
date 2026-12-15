@@ -26,6 +26,7 @@ from sglang.kernels.ops.moe.sm12x_w5a8_moe import (
     _TILE_M,
     act_quant_scatter,
     is_sm12x_w5a8_available,
+    quantize_w5a8,
     silu_mul_quant,
     w5a8_combine,
     w5a8_gemm,
@@ -1300,3 +1301,38 @@ class TestRunner:
         assert torch.isfinite(out).all()
         rel = _rel_l2(out.double(), ref)
         assert rel <= self.REL_TOL, rel
+
+
+class TestRequantBackend:
+    """The on-the-fly W5A8 arm requantizes a BF16 checkpoint on the GPU while
+    ``build_w5_ckpt.py`` produced the same payload on the CPU, so the payload must
+    not depend on which backend ran the quantizer."""
+
+    @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+    @pytest.mark.parametrize("scale", [1.0, 1e-20, 1e20])
+    def test_payload_is_the_same_bytes_on_cpu_and_cuda(self, dtype, scale):
+        """The bytes must not depend on which backend ran the quantizer: the
+        loader requantizes on the GPU while ``build_w5_ckpt.py`` ran on the CPU.
+        This pins CPU/CUDA agreement, not the exponent rule -- a float32
+        ``ceil(log2(amax / 6))`` would agree with itself across backends here. The
+        guard against a transcendental regression is the ``mant-one-ulp-over``
+        digest case. The tiny and huge scales cover an exponent floor/ceiling the
+        mid range cannot reach, and one row is zeroed to cover the all-zero tile."""
+        g = torch.Generator().manual_seed(4)
+        w = torch.randn(64, 96, generator=g, dtype=torch.float32).to(dtype) * scale
+        w[0] = 0.0
+        w[1, 0] = 1e-30 if scale == 1.0 else scale * 1e-30
+        cpu_packed, cpu_scale = quantize_w5a8(w)
+        cuda_packed, cuda_scale = quantize_w5a8(w.cuda())
+        assert torch.equal(cpu_packed, cuda_packed.cpu())
+        assert torch.equal(cpu_scale, cuda_scale.cpu())
+
+    def test_a_float64_weight_takes_the_float64_path_and_agrees(self):
+        """The producer runs in float64; a float64 weight must reach the same
+        bytes as the float32 bulk path the loader uses."""
+        g = torch.Generator().manual_seed(11)
+        w = torch.randn(64, 96, generator=g, dtype=torch.float32)
+        packed32, scale32 = quantize_w5a8(w)
+        packed64, scale64 = quantize_w5a8(w.double())
+        assert torch.equal(packed32, packed64)
+        assert torch.equal(scale32, scale64)

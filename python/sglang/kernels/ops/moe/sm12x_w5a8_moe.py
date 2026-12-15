@@ -165,16 +165,30 @@ def quantize_w5a8(
     ``block x block`` tile. Whether ``5K/8`` is a legal row stride for the
     kernels is the loader's question, not this function's.
 
-    Bit-identical to the ``build_w5_ckpt.py`` producer: float64 grid math,
+    Bit-identical to the ``build_w5_ckpt.py`` producer:
     ``scale = 2 ** ceil(log2(amax / 6))`` per tile, round-to-nearest with ties
     **toward zero** (at an exact midpoint the smaller magnitude wins, which is
     what ``torch.bucketize(..., right=False)`` does -- ties are 1.9% of a real
     expert's elements and ``right=True`` would change 3.4% of the packed
     bytes), and -0 folded into +0 (the producer emits no code 16).
-    ``float64`` is not cosmetic -- the tie tests are exact rational comparisons,
-    and a float32 weight promotes differently. The loader hands it CPU tensors
-    for the same reason: ``log2`` of a non-dyadic amax is the one step whose
-    rounding could differ between backends, and the scale byte hangs on it.
+
+    Nothing here needs ``float64``, and that is what lets the loader quantize on
+    the GPU. The exponent is derived below by comparison instead of by ``log2``,
+    so no step rounds; every other step is exact in ``float32`` -- the tie tests
+    are exact rational comparisons against the E2M2 midpoints (all dyadic), and
+    dividing a weight by the power-of-two scale only shifts the exponent. A
+    ``float64`` weight still runs in ``float64`` so the offline producer keeps the
+    arithmetic it was written in, and ``test_quantize_w5a8_payload_is_pinned_by_a_digest``
+    plus the cross-backend test pin that the two give the same bytes.
+
+    One input class does separate the two paths, and it is not a source dtype: an
+    amax one ulp above ``6 * 2 ** k`` (``6144.000000000002`` in ``float64``,
+    ``6144.00048828125`` in ``float32``). There ``ceil(log2(amax / 6))`` rounds the
+    quotient back onto the power of two and returns ``k``, while the true ceiling,
+    which the comparison returns, is ``k + 1``. ``bfloat16``, ``float16`` and
+    ``float32`` mantissas are either exactly ``0.75`` (the tie, where both paths
+    agree) or at least ``2 ** -23`` off the boundary, so no checkpoint that
+    ``build_w5_ckpt.py`` could read reaches it.
 
     Raises ``ValueError`` if ``N`` or ``K`` is not a multiple of ``block``: a
     partial tile has no scale the kernel could read.
@@ -186,22 +200,45 @@ def quantize_w5a8(
         raise ValueError(
             f"W5A8 tiles are {block}x{block}: a {n}x{k} weight has partial tiles"
         )
-    w = weight.to(torch.float64)
-    mids = torch.tensor(_W5_MIDPOINTS, dtype=torch.float64, device=weight.device)
+    # float32 represents every value of the dtypes a source can hold (bfloat16,
+    # float16, float32) without rounding, and is what the sm120 tensor cores are
+    # fast at; a float64 caller keeps float64.
+    bulk = torch.float64 if weight.dtype == torch.float64 else torch.float32
+    w = weight.to(bulk)
+    mids = torch.tensor(_W5_MIDPOINTS, dtype=bulk, device=weight.device)
     nb, kb = n // block, k // block
     tiles = (
         w.reshape(nb, block, kb, block)
         .permute(0, 2, 1, 3)
         .reshape(nb, kb, block * block)
     )
-    amax = tiles.abs().amax(-1)
     # The producer divides by 6, not by the grid max 7: amax/scale lands in
     # (3, 6]. An all-zero tile would take log2(0); the kernel rejects a zero
     # scale byte, so the exponent floor is the tie-breaker there.
-    exp = torch.ceil(
-        torch.log2(amax.clamp(min=torch.finfo(torch.float32).tiny) / _W5_SCALE_MAX)
+    amax = tiles.abs().amax(-1).clamp(min=torch.finfo(torch.float32).tiny)
+    # ceil(log2(amax / 6)) without a transcendental, so nothing rounds. Write
+    # amax = mant * 2 ** e2 with mant in [0.5, 1) (torch.frexp). Then
+    # ceil(log2(amax / 6)) == e2 - 3 exactly when amax <= 6 * 2 ** (e2 - 3)
+    # == (6 / 8) * 2 ** e2, i.e. when mant <= 6 / 8, and e2 - 2 otherwise. Both
+    # sides of that comparison are exact in float32 -- mant comes straight out of
+    # the weight -- and the mant == 0.75 tie is amax == 3 * 2 ** (e2 - 2), whose
+    # quotient by 6 is the exact power of two 2 ** (e2 - 3), so it takes the
+    # lower branch, which is what a ceiling of an exact integer returns.
+    # An inf tile needs no special case: frexp(inf) returns an inf exponent,
+    # which the clamp below turns into 127, the same value ceil(log2(inf/6))
+    # would have clamped to.
+    mant, e2 = torch.frexp(amax)
+    exp = torch.where(mant <= _W5_SCALE_MAX / 8, e2 - 3.0, e2 - 2.0)
+    # The comparison cannot name the exponent of a non-finite tile, because frexp
+    # leaves e2 unspecified there (torch returns (inf, 0) / (nan, 0) on both
+    # backends) and its mant comparison is false for inf, so both would fall to
+    # e2 - 2 = -2. ceil(log2(inf / 6)) clamped to 127, so say so; a NaN tile keeps
+    # a NaN exponent, which casts to scale byte 0 and is rejected, rather than
+    # silently rescaling a corrupt tile by 2 ** -2.
+    exp = torch.where(amax.isinf(), torch.full_like(exp, 127.0), exp)
+    exp = torch.where(amax.isnan(), torch.full_like(exp, float("nan")), exp).clamp(
+        min=-126.0, max=127.0
     )
-    exp = exp.clamp(min=-126.0, max=127.0)
     scale = torch.pow(2.0, exp)
     scaled = (tiles / scale[:, :, None]).clamp(-_W5_E2M2[-1], _W5_E2M2[-1])
     idx = torch.bucketize(scaled.abs().contiguous(), mids, right=False)

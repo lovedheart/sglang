@@ -25,7 +25,6 @@ import json
 import logging
 import os
 import re
-from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set
 
 import torch
@@ -237,38 +236,6 @@ _W5A8_MOE_LAYER_RE = re.compile(r"layers\.(\d+)(?:\.mlp)?\.experts$")
 # A speculative-decode (MTP/NEXTN) subtree renumbers its layers from 0, so the
 # ids in SGLANG_SM12X_MXFP5_LAYERS name the target model, never the draft.
 _DRAFT_MOE_PREFIX_RE = re.compile(r"(?:^|\.)mtp\.")
-
-
-def _quantize_expert(
-    gate_up: tuple[torch.Tensor, torch.Tensor], down: torch.Tensor
-) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor
-]:
-    """One expert's ``(w1, s1, w3, s3, w2, s2)`` payload from its BF16 matrices.
-
-    Split out so the requant loop can run it on a thread pool: ``quantize_w5a8``
-    reduces only by ``max`` and is otherwise elementwise, so its result cannot
-    depend on the thread count or on which other experts are in flight, and a
-    payload quantized in the pool is bit-identical to a serial one. The gate/up
-    halves stay separate matrices here, which is what keeps their scale tiles
-    row-aligned with the two halves of ``w13``.
-    """
-    w1, w1_scale = quantize_w5a8(gate_up[0])
-    w3, w3_scale = quantize_w5a8(gate_up[1])
-    w2, w2_scale = quantize_w5a8(down)
-    return w1, w1_scale, w3, w3_scale, w2, w2_scale
-
-
-# Requantizing a 512-expert layer costs ~1 s of reads against ~110 ms/expert of
-# CPU float64 grid math, so the quantizer is the part worth parallelizing. Four
-# threads is where the measured speedup flattens on a 16-core host (102 ms/expert
-# with one thread, 51 ms with four) while leaving cores for the rest of startup.
-_REQUANT_THREADS = 4
-_REQUANT_CHUNK = 8
-
-
-def _requant_threads(num_experts: int) -> int:
-    return max(1, min(_REQUANT_THREADS, num_experts, os.cpu_count() or 1))
 
 
 _LAYER_ID_RE = re.compile(r"[0-9]+")
@@ -627,60 +594,53 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
                 f"multiple of {_W5_BLOCK} so gate and up rows never share a scale "
                 f"block (got {intermediate})."
             )
+        # Read and quantize where the payload lives, as the MXFP6 arm does:
+        # quantize_w5a8 needs no float64, so an armed layer costs seconds of GPU
+        # time instead of a minute per layer of CPU time.
         source = ExpertSource(
-            f"W5A8 layer {layer_id}", src, layer_id, layer.num_local_experts
-        )
-        num_experts = layer.num_local_experts
-        try:
-            with ThreadPoolExecutor(max_workers=_requant_threads(num_experts)) as pool:
-                for start in range(0, num_experts, _REQUANT_CHUNK):
-                    # The reads stay on this thread -- ExpertSource caches one handle
-                    # per shard, its read path is not known to be thread-safe, and a
-                    # chunk bounds how many BF16 experts are in flight -- while the
-                    # quantizer, which is what the launch actually waits on, runs on
-                    # the pool.
-                    pending = []
-                    for e in range(start, min(start + _REQUANT_CHUNK, num_experts)):
-                        if source.stacked:
-                            w13 = source.matrix(
-                                e, "gate_up_proj", 2 * intermediate, self.hidden_size
-                            )
-                            gate_up = (w13[:intermediate], w13[intermediate:])
-                        else:
-                            gate_up = (
-                                source.matrix(
-                                    e, "gate_proj", intermediate, self.hidden_size
-                                ),
-                                source.matrix(
-                                    e, "up_proj", intermediate, self.hidden_size
-                                ),
-                            )
-                        down = source.matrix(
-                            e, "down_proj", self.hidden_size, intermediate
-                        )
-                        pending.append(
-                            (e, pool.submit(_quantize_expert, gate_up, down))
-                        )
-                    for e, future in pending:
-                        w1, w1_scale, w3, w3_scale, w2, w2_scale = future.result()
-                        # w13 is [gate rows; up rows]; its scale grid is block-indexed.
-                        layer.w13_weight.data[e, :intermediate] = w1
-                        layer.w13_weight.data[e, intermediate:] = w3
-                        layer.w13_weight_scale_e8.data[
-                            e, : intermediate // _W5_BLOCK
-                        ] = w1_scale
-                        layer.w13_weight_scale_e8.data[
-                            e, intermediate // _W5_BLOCK :
-                        ] = w3_scale
-                        layer.w2_weight.data[e] = w2
-                        layer.w2_weight_scale_e8.data[e] = w2_scale
-        finally:
-            source.close()
-        logger.info(
-            "mxfp5_w5a8 layer %d: quantized %d experts from %s",
+            f"W5A8 layer {layer_id}",
+            src,
             layer_id,
             layer.num_local_experts,
-            src,
+            device=str(layer.w13_weight.device),
+        )
+        try:
+            for e in range(layer.num_local_experts):
+                if source.stacked:
+                    w13 = source.matrix(
+                        e, "gate_up_proj", 2 * intermediate, self.hidden_size
+                    )
+                    halves = (w13[:intermediate], w13[intermediate:])
+                else:
+                    halves = (
+                        source.matrix(e, "gate_proj", intermediate, self.hidden_size),
+                        source.matrix(e, "up_proj", intermediate, self.hidden_size),
+                    )
+                for half, gate_or_up in enumerate(halves):
+                    packed, scale = quantize_w5a8(gate_or_up)
+                    # w13 is [gate rows; up rows]; its scale grid is block-indexed.
+                    rows = slice(half * intermediate, (half + 1) * intermediate)
+                    scale_rows = slice(rows.start // _W5_BLOCK, rows.stop // _W5_BLOCK)
+                    layer.w13_weight.data[e, rows] = packed
+                    layer.w13_weight_scale_e8.data[e, scale_rows] = scale
+                packed, scale = quantize_w5a8(
+                    source.matrix(e, "down_proj", self.hidden_size, intermediate)
+                )
+                layer.w2_weight.data[e] = packed
+                layer.w2_weight_scale_e8.data[e] = scale
+        finally:
+            source.close()
+        nbytes = sum(
+            getattr(layer, name).data.numel()
+            for name in (
+                "w13_weight",
+                "w13_weight_scale_e8",
+                "w2_weight",
+                "w2_weight_scale_e8",
+            )
+        )
+        logger.info(
+            "MXFP5 layer %d: %.2f GiB weights from %s", layer_id, nbytes / 2**30, src
         )
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
