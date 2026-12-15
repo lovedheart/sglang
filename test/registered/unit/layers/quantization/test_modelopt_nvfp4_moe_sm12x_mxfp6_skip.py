@@ -251,6 +251,41 @@ class TestSm12xMxfp6PayloadSkip(CustomTestCase):
             )
         self.assertIn(f"stores {NUM_EXPERTS - 1} experts", str(ctx.exception))
 
+    def test_env_attach_reads_through_the_shared_source(self):
+        """The MXFP6 arm requantizes through the same `ExpertSource` the W5A8 arm
+        uses; a second copy of the layout probe is what let the two arms disagree
+        about which BF16 sources were readable."""
+        from sglang.srt.layers.quantization import mxfp5_w5a8
+
+        seen = []
+        real = mxfp5_w5a8.ExpertSource.matrix
+
+        def spy(self, expert, name, rows, cols):
+            seen.append(name)
+            return real(self, expert, name, rows, cols)
+
+        per_expert = {
+            f"{e}.{name}.weight": torch.zeros(
+                (INTERMEDIATE, HIDDEN)
+                if name in ("gate_proj", "up_proj")
+                else (HIDDEN, INTERMEDIATE),
+                dtype=torch.bfloat16,
+            )
+            for e in range(NUM_EXPERTS)
+            for name in ("gate_proj", "up_proj", "down_proj")
+        }
+        with mock.patch.object(mxfp5_w5a8.ExpertSource, "matrix", spy):
+            self._attach_from(
+                per_expert,
+                [
+                    f"model.layers.{ENV_LAYER_ID}.mlp.experts.{e}.{name}.weight"
+                    for e in range(NUM_EXPERTS)
+                    for name in ("gate_proj", "up_proj", "down_proj")
+                ],
+            )
+        self.assertEqual(set(seen), {"gate_proj", "up_proj", "down_proj"})
+        self.assertEqual(len(seen), 3 * NUM_EXPERTS)
+
     def test_env_attach_closes_its_shards_when_a_check_fails(self):
         """A failed fill must still close the source: the arm owns the handle in an
         ExitStack, and a leaked shard file would outlive the error."""

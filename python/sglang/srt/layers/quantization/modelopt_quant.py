@@ -3450,17 +3450,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 f"tp={layer.moe_tp_size}); no MXFP6 arm supports them, baked "
                 "sidecars included."
             )
-        import contextlib
-        import json
-        import os
-
-        from safetensors import safe_open
-
         from sglang.kernels.ops.moe.sm12x_mxfp6_moe import quantize_mxfp6
         from sglang.srt.layers.quantization import mxfp5_w5a8
-
-        with open(os.path.join(src, "model.safetensors.index.json")) as fh:
-            index = json.load(fh)["weight_map"]
 
         # The NVFP4 payload was never loaded for this layer (create_weights
         # skipped it); the packed shapes come from the witness saved there.
@@ -3468,81 +3459,22 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         w2_shape = self._mxfp6_packed_shape(layer, 1)
         num_experts = w13_shape[0]
 
-        keys, base = mxfp5_w5a8.source_expert_keys(index, env_id)
-        if not keys:
+        # Which BF16 layout the source uses, the shard-handle cache and the
+        # per-tensor checks live in the reader the W5A8 arm shares, so the two arms
+        # cannot drift into accepting different sources.
+        source = mxfp5_w5a8.ExpertSource(
+            f"MXFP6 layer {env_id}", src, env_id, num_experts, device="cuda"
+        )
+        if not source.stacked and not layer.moe_runner_config.is_gated:
             raise RuntimeError(
-                f"MXFP6 layer {env_id}: {src!r} declares no expert tensors under "
-                f"layers.{env_id}.(mlp.)experts., so this layer cannot be "
-                "quantized from it."
+                f"MXFP6 layer {env_id}: the per-expert source splits w13 into "
+                "gate_proj and up_proj, but this layer is not gated, so w13 "
+                f"({w13_shape[1]} rows) has no halves to stack."
             )
-        # Two BF16 layouts exist: ModelOpt's stacked one, where a projection is one
-        # [E, rows, cols] tensor, and the per-expert one every HF MoE export ships,
-        # where each expert owns a gate_proj / up_proj / down_proj matrix. Only the
-        # stacked one was read, so the arm could not requantize from the other.
-        stacked = "gate_up_proj" in keys
-        if not stacked:
-            missing = {
-                f"0.{name}.weight" for name in ("gate_proj", "up_proj", "down_proj")
-            } - keys.keys()
-            if missing:
-                raise RuntimeError(
-                    f"MXFP6 layer {env_id}: {src!r} declares neither the stacked "
-                    f"{base}gate_up_proj nor the per-expert {base}"
-                    f"{sorted(missing)[0]}, so this layer cannot be quantized "
-                    "from it."
-                )
-            if not layer.moe_runner_config.is_gated:
-                raise RuntimeError(
-                    f"MXFP6 layer {env_id}: the per-expert source splits w13 into "
-                    "gate_proj and up_proj, but this layer is not gated, so w13 "
-                    f"({w13_shape[1]} rows) has no halves to stack."
-                )
-
-        shards = contextlib.ExitStack()
-        handles: Dict[str, Any] = {}
 
         def _expert_matrix(expert: int, name: str, rows: int, cols: int):
-            """One expert's BF16 weight as fp32. A stacked source keys the whole
-            projection and the expert is a slice of it; a per-expert source keys
-            only that expert's matrix, so it is read whole."""
-            suffix = name if stacked else f"{expert}.{name}.weight"
-            key = keys.get(suffix)
-            if key is None:
-                raise RuntimeError(
-                    f"MXFP6 layer {env_id}: {src!r} declares no {base}{suffix}, so "
-                    "this layer cannot be quantized from it."
-                )
-            path = index[key]
-            path = path if os.path.isabs(path) else os.path.join(src, path)
-            handle = handles.get(path)
-            if handle is None:
-                handle = handles[path] = shards.enter_context(
-                    safe_open(path, framework="pt", device="cuda")
-                )
-            if stacked:
-                lanes = handle.get_slice(key)
-                stored = lanes.get_shape()[0]  # PySafeSlice has no .shape
-                if expert >= stored:
-                    raise RuntimeError(
-                        f"MXFP6 layer {env_id}: {key} stores {stored} experts, "
-                        f"fewer than the {num_experts} this layer has."
-                    )
-                w = lanes[expert]
-            else:
-                w = handle.get_tensor(key)
-            if w.dtype not in mxfp5_w5a8.FLOAT_SOURCE_DTYPES:
-                raise RuntimeError(
-                    f"MXFP6 layer {env_id}: {key} is {w.dtype}, not one of "
-                    f"{[str(d) for d in mxfp5_w5a8.FLOAT_SOURCE_DTYPES]}; "
-                    "requantizing an already-quantized source would stack its "
-                    "error on top."
-                )
-            if tuple(w.shape) != (rows, cols):
-                raise RuntimeError(
-                    f"MXFP6 layer {env_id}: {key} is {tuple(w.shape)}, expected "
-                    f"{(rows, cols)} for {base}{suffix}."
-                )
-            return w.to(torch.float32)
+            """One expert's BF16 weight as fp32, the dtype the kernel takes."""
+            return source.matrix(expert, name, rows, cols).to(torch.float32)
 
         def _quant(names: Tuple[str, ...], rows: int, cols: int):
             """MXFP6 planes + scales for one projection, quantized per expert. A
@@ -3575,14 +3507,14 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         try:
             layer.mxfp6_w13 = _quant(
                 ("gate_up_proj",)
-                if stacked
+                if source.stacked
                 else ("gate_proj", "up_proj"),  # each half of w13
-                w13_shape[1] if stacked else w13_shape[1] // 2,
+                w13_shape[1] if source.stacked else w13_shape[1] // 2,
                 w13_shape[2] * 2,
             )
             layer.mxfp6_w2 = _quant(("down_proj",), w2_shape[1], w2_shape[2] * 2)
         finally:
-            shards.close()
+            source.close()
         nbytes = sum(
             p.numel()
             for p in (

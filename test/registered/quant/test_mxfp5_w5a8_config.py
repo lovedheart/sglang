@@ -728,6 +728,42 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             self.assertEqual(w13.sum().item(), 0.0, "a global scale was kept")
             self.assertEqual(w2.sum().item(), 0.0, "a global scale was kept")
 
+    def test_requant_reads_through_the_shared_source(self):
+        """Both BF16 requant arms must read experts through `ExpertSource`, not a
+        private copy of the layout probe -- the copies are what let one arm read a
+        stacked source while the other refused it."""
+        from unittest import mock
+
+        from sglang.srt.layers.quantization import mxfp5_w5a8
+
+        seen = []
+        real = mxfp5_w5a8.ExpertSource.matrix
+
+        def spy(self, expert, name, rows, cols):
+            seen.append(name)
+            return real(self, expert, name, rows, cols)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self.src = tmp
+            self._write_bf16_ckpt(tmp)
+            method, layer = self._method(), self._layer()
+            self._create(method, layer)
+            with (
+                envs.SGLANG_SM12X_BF16_SRC.override(tmp),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                mock.patch.object(mxfp5_w5a8.ExpertSource, "matrix", spy),
+            ):
+                method.process_weights_after_loading(layer)
+        self.assertEqual(
+            seen,
+            [
+                name
+                for _ in range(self.EXPERTS)
+                for name in ("gate_proj", "up_proj", "down_proj")
+            ],
+            "the W5A8 arm did not read every expert through the shared source",
+        )
+
     def test_requant_reports_a_stacked_source_with_too_few_experts(self):
         """A stacked source shorter than the layer must be named, not raised as a
         bare IndexError out of the slice."""
