@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import inspect
+import os
 
 import pytest
 import torch
@@ -1195,6 +1196,15 @@ class TestRunner:
         stay capture-legal: torch.bincount round-trips through the host and
         aborts capture, which is why the expert counts come from a scatter_add_
         of ones. Capture must also produce the eager result bit for bit."""
+        if os.environ.get("PYTORCH_NO_CUDA_MEMORY_CACHING") == "1":
+            # The documented memory-check recipe (compute-sanitizer +
+            # PYTORCH_NO_CUDA_MEMORY_CACHING=1, which is what makes in-segment OOB
+            # visible at all) removes the caching allocator, and capture needs its
+            # private pool: cudaStreamBeginCapture fails with
+            # cudaErrorStreamCaptureUnsupported. Nothing is wrong with the layer --
+            # skip rather than report a failure that would send someone hunting a
+            # memory bug that is not there.
+            pytest.skip("CUDA graph capture needs torch's caching allocator")
         dispatch, quant_info, cfg, _ = self._case(seed=11)
         eager = fused_experts_none_to_sm12x_w5a8(
             dispatch, quant_info, cfg
