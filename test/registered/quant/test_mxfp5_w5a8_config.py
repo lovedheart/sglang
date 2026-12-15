@@ -463,6 +463,49 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             modelopt_quant._DRAFT_MOE_PREFIX_RE.pattern,
         )
 
+    def test_both_arms_read_a_bare_expert_module_path(self):
+        # A bare-name export builds its experts at model.layers.<id>.experts, so a
+        # gate that only understood .mlp.experts answers "not a MoE layer" for
+        # every layer of such a checkpoint and both env lists go inert.
+        from sglang.srt.layers.quantization import modelopt_quant
+
+        with (
+            envs.SGLANG_SM12X_MXFP5_LAYERS.override("5"),
+            envs.SGLANG_SM12X_BF16_SRC.override("/unused"),
+        ):
+            self.assertEqual(_w5a8_requant_layer_id("model.layers.5.experts"), 5)
+        with envs.SGLANG_SM12X_MXFP6_LAYERS.override("8"):
+            method = SimpleNamespace(mxfp6_env_layer_id=None)
+            modelopt_quant._mxfp6_env_tag(method, "model.layers.8.experts")
+            self.assertEqual(method.mxfp6_env_layer_id, 8)
+
+    def test_the_draft_subtree_stays_off_both_arms_with_either_spelling(self):
+        from sglang.srt.layers.quantization import modelopt_quant
+
+        with (
+            envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+            envs.SGLANG_SM12X_BF16_SRC.override("/unused"),
+        ):
+            self.assertEqual(_w5a8_requant_layer_id("mtp.layers.0.experts"), -1)
+        # An empty MXFP6 list names no layer at all, which would let the draft
+        # guard pass vacuously; "0" names the id the draft reuses, so the guard is
+        # only proven by refusing mtp.layers.0 while accepting model.layers.0.
+        with envs.SGLANG_SM12X_MXFP6_LAYERS.override("0"):
+            for draft, prefix in (
+                (True, "mtp.layers.0.experts"),
+                (True, "mtp.layers.0.mlp.experts"),
+                (False, "model.layers.0.experts"),
+                (False, "model.layers.0.mlp.experts"),
+            ):
+                method = SimpleNamespace(mxfp6_env_layer_id=None)
+                modelopt_quant._mxfp6_env_tag(method, prefix)
+                if draft:
+                    self.assertIsNone(
+                        method.mxfp6_env_layer_id, f"{prefix} is the draft model"
+                    )
+                else:
+                    self.assertEqual(method.mxfp6_env_layer_id, 0, prefix)
+
     def test_requant_closes_its_shards_when_a_check_fails(self):
         # safetensors' safe_open has no close(), only __exit__, so an ExitStack
         # owns the shard handles; a failed fill must not leave them open.

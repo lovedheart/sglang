@@ -85,7 +85,10 @@ def _packed_cols(k: int, what: str) -> int:
     return packed
 
 
-_W5A8_MOE_LAYER_RE = re.compile(r"layers\.(\d+)\.mlp\.experts$")
+# `layers.<id>.mlp.experts` for most exports, `layers.<id>.experts` for bare-name
+# ones; a prefix whose id cannot be read is invisible to the arm. Kept identical
+# to modelopt_quant's _MXFP6_MOE_LAYER_RE so the two arms agree.
+_W5A8_MOE_LAYER_RE = re.compile(r"layers\.(\d+)(?:\.mlp)?\.experts$")
 # A speculative-decode (MTP/NEXTN) subtree renumbers its layers from 0, so the
 # ids in SGLANG_SM12X_MXFP5_LAYERS name the target model, never the draft.
 _DRAFT_MOE_PREFIX_RE = re.compile(r"(?:^|\.)mtp\.")

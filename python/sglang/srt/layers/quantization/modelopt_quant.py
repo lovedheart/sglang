@@ -870,7 +870,11 @@ E3M4_BLOCK_FP8_ALGO = "FP8_PB_WO_E3M4"
 # pipeline never sees them; the sm12x_nvfp4_bf16 runner reads them directly
 # in process_weights_after_loading and takes its MXFP6 arm for the layer.
 MXFP6_MOE_ALGO = "MXFP6_PB_WO_E2M3"
-_MXFP6_MOE_LAYER_RE = re.compile(r"layers\.(\d+)\.mlp\.experts$")
+# A fused-MoE layer is `layers.<id>.mlp.experts` in most exports but
+# `layers.<id>.experts` in bare-name ones, and a layer whose id this cannot read
+# is invisible to SGLANG_SM12X_MXFP6_LAYERS. Kept identical to mxfp5_w5a8's
+# pattern so the two arms cannot disagree about which layer a prefix names.
+_MXFP6_MOE_LAYER_RE = re.compile(r"layers\.(\d+)(?:\.mlp)?\.experts$")
 
 
 def _collect_mxfp6_moe_layer_ids(quantized_layers: Dict[str, Dict[str, Any]]) -> set:
