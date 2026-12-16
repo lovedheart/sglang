@@ -82,7 +82,8 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         # "fp6_e2m3" packs 4 codes into 3 bytes, "fp8_e3m4" stores one 8-bit
         # e3m4 code (4-bit mantissa) per value in an fp8 container; the two
         # packed formats add fp32 row scales. Only these three values are
-        # meaningful, and each is compared by equality in qwen4_exp.py, so an
+        # meaningful, and the three quantized ones are compared by equality in
+        # qwen4_exp.py ("bf16" is just an explicit spelling of the default), so an
         # unrecognised string (or a typo like "fp8-e3m4") would silently select
         # the bf16 table -- and then decode e3m4 bytes as e4m3. Reject it here.
         # text_config-scoped.

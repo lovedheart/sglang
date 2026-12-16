@@ -203,7 +203,7 @@ def test_e3m4_config_gate_and_guards():
     assert _ple_table_is_e3m4(cfg)
     # Same container dtype as fp8_e4m3, so the routes must stay disjoint. Pass a
     # real Fp8Config: with quant_config=None the fp8 predicate returns False
-    # before it ever consults the config, so None cannot prove disjointness.
+    # before it ever consults the config, so None cannot show the two are apart.
     from sglang.srt.layers.quantization.fp8 import Fp8Config
 
     plain = Qwen4ExpTextConfig(
@@ -229,6 +229,50 @@ def test_e3m4_config_gate_and_guards():
     )
     with pytest.raises(TypeError, match="fp8_e3m4"):
         Qwen4ExpPinnedHostEmbedding(bf16, is_e3m4=True)
+
+
+def test_ple_table_formats_reject_a_missing_offload_gather(monkeypatch):
+    """The packed formats are decoded by the offload gather and by nothing else,
+    so both ways of losing that gather must fail at construction instead of
+    serving the stored bytes: offload switched off, or hi_engram replacing the
+    embedding module (which serves rows as stored, so fp6 needs this gate just as
+    much as e3m4 does)."""
+    from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+    from sglang.srt.models import qwen4_exp as qe
+
+    def _cfg(dtype):
+        return Qwen4ExpTextConfig(
+            vocab_size=64,
+            hidden_size=16,
+            hc_count=2,
+            ple_embed_dim=64,
+            ple_embedding_dtype=dtype,
+        )
+
+    def _hi_engram(enabled):
+        monkeypatch.setattr(
+            qe,
+            "get_memory",
+            lambda: SimpleNamespace(enable_hi_engram=enabled),
+        )
+
+    _hi_engram(False)
+    for packed in ("fp6_e2m3", "fp8_e3m4"):
+        with pytest.raises(ValueError, match="requires ple_offload_embedding"):
+            qe._check_ple_table_backend_support(_cfg(packed), offload_embedding=False)
+        # Offloaded and no hi_engram: the gather that decodes the rows is present.
+        qe._check_ple_table_backend_support(_cfg(packed), offload_embedding=True)
+
+    _hi_engram(True)
+    for packed in ("fp6_e2m3", "fp8_e3m4"):
+        with pytest.raises(ValueError, match="hi_engram replaces"):
+            qe._check_ple_table_backend_support(_cfg(packed), offload_embedding=True)
+
+    # A bf16 table needs neither: it is what hi_engram serves raw, and what an
+    # nn.Embedding holds.
+    for offload in (False, True):
+        qe._check_ple_table_backend_support(_cfg(None), offload_embedding=offload)
+        qe._check_ple_table_backend_support(_cfg("bf16"), offload_embedding=offload)
 
 
 def test_e3m4_flag_drives_row_scales_from_config():

@@ -18,6 +18,7 @@ Triton gather kernel reading from the file-backed table matches a torch gather.
 import os
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 import torch
@@ -496,6 +497,312 @@ class TestPleFileTableGatherOnDevice(CustomTestCase):
             expected = table[ids.cpu()].to("cuda")
             self.assertTrue(torch.equal(out, expected))
 
+    def test_staged_segment_gather_matches_the_in_kernel_gather(self):
+        """Reading a segment table's rows on the host must give the kernel the
+        same rows its own segment indirection gives it.
+
+        This pairing is what makes host staging safe to turn on: the indirection
+        maps *table* rows while staged indices number the staged buffer, so a
+        gather that kept the indirection and passed staged indices would read
+        real bytes at the wrong rows -- wrong embeddings, no error, and nothing
+        else in the suite would notice.
+        """
+        import triton
+
+        from sglang.srt.layers.ple_host_table import (
+            allocate_ple_safetensors_table,
+        )
+        from sglang.srt.models.qwen4_exp import (
+            _gather_ple_embedding_from_pinned_kernel,
+        )
+
+        shards, per_shard, dim = 3, 64, 160
+        total = shards * per_shard
+        # Row 63/64 and 127/128 straddle the segment seams.
+        ids = torch.tensor(
+            [0, 5, 63, 64, 99, 127, 128, 191], dtype=torch.int64, device="cuda"
+        )
+        block_d = triton.next_power_of_2(dim)
+        with tempfile.TemporaryDirectory() as d:
+            _write_fake_ple_checkpoint(
+                d, shards=shards, rows=per_shard, row_bytes=dim, dtype="F8_E4M3"
+            )
+            tbl = allocate_ple_safetensors_table(
+                model_dir=d,
+                prefix="model.layers.2.ple.ple_embedding.ngram_embedding",
+                dtype=torch.float8_e4m3fn,
+                row_bytes=dim,
+                shard_size=per_shard,
+                vocab_start=0,
+                vocab_end=total,
+            )
+
+            starts, ends, bases, seg_block = tbl.indirection_tensors("cuda")
+            direct = torch.empty(ids.numel(), dim, dtype=torch.bfloat16, device="cuda")
+            _gather_ple_embedding_from_pinned_kernel[(ids.numel(),)](
+                0,
+                0,
+                ids,
+                direct,
+                embedding_dim=dim,
+                tp_vocab_start=0,
+                tp_vocab_end=total,
+                is_fp8=True,
+                is_fp6=False,
+                is_e3m4=False,
+                BLOCK_D=block_d,
+                seg_starts=starts,
+                seg_ends=ends,
+                seg_bases=bases,
+                SEG_COUNT=len(tbl.segments),
+                SEG_BLOCK=seg_block,
+            )
+
+            rows = ids.cpu()
+            staged = torch.empty(
+                (rows.numel(), dim), dtype=torch.uint8, pin_memory=True
+            )
+            tbl.gather_rows(rows, staged)
+            staged_dev = staged.to("cuda", non_blocking=True)
+            staged_out = torch.empty(
+                rows.numel(), dim, dtype=torch.bfloat16, device="cuda"
+            )
+            _gather_ple_embedding_from_pinned_kernel[(rows.numel(),)](
+                staged_dev.data_ptr(),
+                0,
+                torch.arange(rows.numel(), dtype=torch.int64, device="cuda"),
+                staged_out,
+                embedding_dim=dim,
+                tp_vocab_start=0,
+                tp_vocab_end=rows.numel(),
+                is_fp8=True,
+                is_fp6=False,
+                is_e3m4=False,
+                BLOCK_D=block_d,
+                SEG_COUNT=0,
+            )
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(staged_out, direct))
+
+    def test_staging_cap_falls_back_to_the_in_kernel_read(self):
+        """A gather bigger than the cap must not grow the pinned arena; it
+        returns None so the caller reads in the kernel instead."""
+        from sglang.srt.environ import envs
+        from sglang.srt.layers.ple_host_table import (
+            allocate_ple_safetensors_table,
+        )
+        from sglang.srt.models.qwen4_exp import Qwen4ExpPinnedHostEmbedding
+
+        shards, per_shard, row_bytes = 2, 64, 160
+        with tempfile.TemporaryDirectory() as d:
+            _write_fake_ple_checkpoint(
+                d, shards=shards, rows=per_shard, row_bytes=row_bytes, dtype="F8_E4M3"
+            )
+            tbl = allocate_ple_safetensors_table(
+                model_dir=d,
+                prefix="model.layers.2.ple.ple_embedding.ngram_embedding",
+                dtype=torch.float8_e4m3fn,
+                row_bytes=row_bytes,
+                shard_size=per_shard,
+                vocab_start=0,
+                vocab_end=shards * per_shard,
+            )
+            stub = SimpleNamespace(
+                weight=torch.empty(0, dtype=torch.float8_e4m3fn),
+                _segments=tbl,
+                _table_fd=None,
+                _has_row_scales=False,
+                row_scales=None,
+                _file_prefetcher=None,
+            )
+            ids = torch.arange(64, dtype=torch.int64, device="cuda")
+            with envs.SGLANG_QWEN4_PLE_HOST_STAGE_MAX_ROWS.override(None):
+                staged = Qwen4ExpPinnedHostEmbedding._stage_rows(stub, ids, 0, 128)
+            self.assertIsNotNone(staged)
+            self.assertEqual(staged[0].shape[0], 64)
+            with envs.SGLANG_QWEN4_PLE_HOST_STAGE_MAX_ROWS.override(32):
+                self.assertIsNone(
+                    Qwen4ExpPinnedHostEmbedding._stage_rows(stub, ids, 0, 128)
+                )
+
+    def test_a_staged_gather_carries_the_row_scales_with_its_rows(self):
+        """A row-scale table (packed fp6 codes + one fp32 per row) is the case
+        where staging could go quietly wrong: the staged rows are renumbered, so
+        the scales have to be gathered in the same order, or the kernel decodes a
+        row and multiplies it by some other row's scale.
+        """
+        import triton
+
+        from sglang.srt.layers.ple_host_table import (
+            allocate_ple_safetensors_table,
+        )
+        from sglang.srt.models.qwen4_exp import (
+            Qwen4ExpPinnedHostEmbedding,
+            _gather_ple_embedding_from_pinned_kernel,
+        )
+
+        shards, per_shard, dim = 2, 64, 160
+        row_bytes = dim // 4 * 3  # fp6 packs four codes into three bytes
+        total = shards * per_shard
+        # Deliberately unsorted, straddling the segment seam, with id 5 twice:
+        # staging dedups and sorts, so ascending unique ids would let a gather
+        # that staged in ``ids`` order pass for the correct one.
+        ids = torch.tensor([64, 0, 99, 5, 127, 63, 5], dtype=torch.int64, device="cuda")
+        scales = torch.linspace(0.5, 2.0, total, dtype=torch.float32)
+        block_d = triton.next_power_of_2(dim)
+        with tempfile.TemporaryDirectory() as d:
+            _write_fake_ple_checkpoint(
+                d, shards=shards, rows=per_shard, row_bytes=row_bytes, dtype="U8"
+            )
+            tbl = allocate_ple_safetensors_table(
+                model_dir=d,
+                prefix="model.layers.2.ple.ple_embedding.ngram_embedding",
+                dtype=torch.uint8,
+                row_bytes=row_bytes,
+                shard_size=per_shard,
+                vocab_start=0,
+                vocab_end=total,
+            )
+            scales_dev = scales.to("cuda")
+
+            def launch(
+                weight_ptr, scale_ptr, gather_ids, out, vocab_end, seg_count, seg_block
+            ):
+                _gather_ple_embedding_from_pinned_kernel[(gather_ids.numel(),)](
+                    weight_ptr,
+                    scale_ptr,
+                    gather_ids,
+                    out,
+                    embedding_dim=dim,
+                    tp_vocab_start=0,
+                    tp_vocab_end=vocab_end,
+                    is_fp8=False,
+                    is_fp6=True,
+                    BLOCK_D=block_d,
+                    **(
+                        {}
+                        if seg_count == 0
+                        else dict(
+                            seg_starts=starts,
+                            seg_ends=ends,
+                            seg_bases=bases,
+                            SEG_COUNT=seg_count,
+                            SEG_BLOCK=seg_block,
+                        )
+                    ),
+                )
+
+            starts, ends, bases, seg_block = tbl.indirection_tensors("cuda")
+            direct = torch.empty(ids.numel(), dim, dtype=torch.bfloat16, device="cuda")
+            launch(
+                0,
+                scales_dev.data_ptr(),
+                ids,
+                direct,
+                total,
+                len(tbl.segments),
+                seg_block,
+            )
+
+            stub = SimpleNamespace(
+                weight=torch.empty(0, dtype=torch.uint8),
+                _segments=tbl,
+                _table_fd=None,
+                _has_row_scales=True,
+                row_scales=scales,
+                _file_prefetcher=None,
+            )
+            staged, staged_scales, local = Qwen4ExpPinnedHostEmbedding._stage_rows(
+                stub, ids, 0, total
+            )
+            self.assertEqual(staged.shape[0], 6, "one staged row per distinct id")
+            self.assertEqual(list(staged_scales.cpu()[1].shape), [])
+            self.assertTrue(
+                torch.equal(staged_scales.cpu(), scales[torch.unique(ids.cpu())]),
+                "the staged scales must be the staged rows' own scales, in "
+                "the deduped order the staged rows are in",
+            )
+            staged_out = torch.empty(
+                ids.numel(), dim, dtype=torch.bfloat16, device="cuda"
+            )
+            launch(
+                staged.data_ptr(),
+                staged_scales.data_ptr(),
+                local,
+                staged_out,
+                staged.shape[0],
+                0,
+                1,
+            )
+            torch.cuda.synchronize()
+            self.assertTrue(torch.equal(staged_out, direct))
+
+
+class TestPleSegmentRowCoverage(CustomTestCase):
+    """Row-to-segment coverage on a hand-built table: no device, no mmap."""
+
+    def test_a_row_below_the_first_segment_is_an_error_not_the_last_segment(self):
+        """``segment_of_rows`` returns -1 there; indexing a list with -1 would
+        read the *last* shard and name the wrong file in the message."""
+        from sglang.srt.layers.ple_host_table import PleSegment, PleSegmentTable
+
+        seg = PleSegment(
+            fd=-1, file_off=0, addr=0, nbytes=0, row_start=16, row_end=32, buffer=None
+        )
+        tbl = PleSegmentTable([seg], row_bytes=8)
+        with self.assertRaisesRegex(ValueError, "below the first"):
+            tbl.gather_rows(torch.tensor([3]), torch.empty(1, 8, dtype=torch.uint8))
+
+    def test_advising_skips_rows_no_segment_contains(self):
+        from sglang.srt.layers import ple_host_table as pht
+        from sglang.srt.layers.ple_host_table import PleSegment, PleSegmentTable
+
+        seg = PleSegment(
+            fd=7,
+            file_off=4096,
+            addr=0,
+            nbytes=4096,
+            row_start=16,
+            row_end=32,
+            buffer=None,
+        )
+        tbl = PleSegmentTable([seg], row_bytes=8)
+        with mock.patch("os.posix_fadvise") as fadvise:
+            advised = pht.advise_segment_rows_willneed(tbl, torch.tensor([3, 20, 21]))
+        self.assertGreater(advised, 0)
+        for call in fadvise.call_args_list:
+            fd, off = call.args[0], call.args[1]
+            self.assertEqual(fd, 7)
+            self.assertGreaterEqual(off, 4096, "no advice may aim before the shard")
+
+
+class TestPleFilePrefetcherRecency(CustomTestCase):
+    def test_note_hits_advances_only_touched_segments(self):
+        """The staged host read bypasses ``enqueue``, which is otherwise the only
+        writer of the recency the LRU trim evicts by."""
+        from sglang.srt.layers.ple_host_table import (
+            PleFilePrefetcher,
+            PleSegment,
+            PleSegmentTable,
+        )
+
+        def seg(a, b):
+            return PleSegment(
+                fd=-1, file_off=0, addr=0, nbytes=0, row_start=a, row_end=b, buffer=None
+            )
+
+        tbl = PleSegmentTable([seg(0, 10), seg(10, 20), seg(20, 30)], row_bytes=8)
+        pf = PleFilePrefetcher(row_bytes=8, segments=tbl)
+        try:
+            pf.note_hits(torch.tensor([1, 12]))
+            self.assertEqual(pf.hit_cycles(), [1, 1, 0])
+            pf.note_hits(torch.tensor([25]))
+            self.assertEqual(
+                pf.hit_cycles(), [1, 1, 2], "untouched rows keep their age"
+            )
+        finally:
+            pf.close()
+
 
 def _write_fake_ple_checkpoint(d, shards=3, rows=64, row_bytes=120, dtype="U8"):
     """Mini checkpoint: uint8 (packed fp6, + fp32 row scales) or F8_E4M3."""
@@ -627,6 +934,118 @@ class TestPleSafetensorsAllocator(CustomTestCase):
             )
             np.testing.assert_array_equal(got, want)
 
+    def _table(self, d, shards, rows, row_bytes=120, vocab_start=0, vocab_end=None):
+        from sglang.srt.layers.ple_host_table import (
+            allocate_ple_safetensors_table,
+        )
+
+        return allocate_ple_safetensors_table(
+            model_dir=d,
+            prefix=self.PREFIX,
+            dtype=torch.uint8,
+            row_bytes=row_bytes,
+            shard_size=rows,
+            vocab_start=vocab_start,
+            vocab_end=shards * rows if vocab_end is None else vocab_end,
+        )
+
+    def _saved_rows(self, d, shard):
+        """One checkpoint shard's rows straight from the file: the reference a
+        host-side read of the segment table has to reproduce byte for byte."""
+        import safetensors.numpy
+
+        key = (
+            "model.language_model.layers.1.ple.ple_embedding"
+            f".ngram_embedding.shard_{shard}.weight"
+        )
+        with safetensors.numpy.safe_open(
+            os.path.join(d, f"ple-{shard:05d}.safetensors"), framework="np"
+        ) as f:
+            return f.get_tensor(key)
+
+    def test_gather_rows_matches_the_saved_tensors_across_segments(self):
+        import numpy as np
+
+        with tempfile.TemporaryDirectory() as d:
+            _write_fake_ple_checkpoint(d, shards=3, rows=64)
+            tbl = self._table(d, shards=3, rows=64)
+            # First row, both segment seams, the last row, a duplicate, unsorted:
+            # the bucketing must not reorder or drop anything.
+            rows = torch.tensor([0, 63, 64, 65, 127, 128, 191, 64, 130])
+            out = torch.empty((rows.numel(), 120), dtype=torch.uint8, pin_memory=True)
+            tbl.gather_rows(rows, out)
+            want = torch.from_numpy(
+                np.concatenate([self._saved_rows(d, i) for i in range(3)])
+            )[rows]
+            self.assertTrue(torch.equal(out, want))
+
+    def test_gather_rows_reads_a_tp_local_table_from_its_single_segment(self):
+        # Rank rows [64, 128) are shard 1's rows, but numbered from 0.
+        with tempfile.TemporaryDirectory() as d:
+            _write_fake_ple_checkpoint(d, shards=3, rows=64)
+            tbl = self._table(d, shards=3, rows=64, vocab_start=64, vocab_end=128)
+            rows = torch.tensor([0, 5, 63])
+            out = torch.zeros((3, 120), dtype=torch.uint8, pin_memory=True)
+            tbl.gather_rows(rows, out)
+            self.assertTrue(
+                torch.equal(out, torch.from_numpy(self._saved_rows(d, 1))[rows])
+            )
+
+    def test_gather_rows_refuses_a_row_outside_every_segment(self):
+        with tempfile.TemporaryDirectory() as d:
+            _write_fake_ple_checkpoint(d, shards=2, rows=32)
+            tbl = self._table(d, shards=2, rows=32)
+            # Rows [64, ...) belong to a shard this rank does not map: reading
+            # them off the end of the last segment would be silent garbage.
+            with self.assertRaisesRegex(ValueError, "row outside segment"):
+                tbl.gather_rows(
+                    torch.tensor([64]), torch.empty((1, 120), dtype=torch.uint8)
+                )
+
+    def test_advising_a_segment_table_reaches_every_shard_file(self):
+        from sglang.srt.layers.ple_host_table import (
+            advise_segment_rows_willneed,
+        )
+
+        with tempfile.TemporaryDirectory() as d:
+            _write_fake_ple_checkpoint(d, shards=2, rows=32)
+            tbl = self._table(d, shards=2, rows=32)
+            calls = []
+            with mock.patch(
+                "os.posix_fadvise",
+                side_effect=lambda fd, off, length, advice: calls.append(
+                    (fd, off, length, advice)
+                ),
+            ):
+                self.assertEqual(
+                    advise_segment_rows_willneed(
+                        tbl, torch.tensor([], dtype=torch.int64)
+                    ),
+                    0,
+                )
+                advised = advise_segment_rows_willneed(
+                    tbl, torch.tensor([0, 5, 32, 40], dtype=torch.int64)
+                )
+            seg0, seg1 = tbl.segments
+            self.assertEqual({c[0] for c in calls}, {seg0.fd, seg1.fd})
+            self.assertTrue(all(c[3] == os.POSIX_FADV_WILLNEED for c in calls))
+            self.assertGreater(advised, 0)
+            # Advice has to be relative to each shard's own byte range: row r of
+            # a segment lives at file_off + (r - row_start) * row_bytes, and
+            # advising a table-relative offset instead would warm the wrong
+            # bytes and leave the real ones cold. Rows asked: 0 and 5 of shard 0,
+            # local 0 and 8 of shard 1.
+            span = {}
+            for fd, off, length, _ in calls:
+                lo, hi = span.get(fd, (off, off + length))
+                span[fd] = (min(lo, off), max(hi, off + length))
+            lo, hi = span[seg0.fd]
+            self.assertLessEqual(lo, seg0.file_off)
+            self.assertGreaterEqual(hi, seg0.file_off + 6 * tbl.row_bytes)
+            lo, hi = span[seg1.fd]
+            self.assertLessEqual(lo, seg1.file_off)
+            self.assertGreaterEqual(hi, seg1.file_off + 9 * tbl.row_bytes)
+
     def test_stored_dtype_mismatch_is_refused(self):
         # bf16 is a supported table dtype, but not against a uint8 checkpoint:
         # reinterpreting the bytes would silently read garbage.
@@ -723,11 +1142,11 @@ class TestPleSafetensorsAllocator(CustomTestCase):
                 def _advise(self, pages):
                     advised.extend(pages)
 
-            p = Probe.__new__(Probe)
-            PleFilePrefetcher.__init__(
-                p, path=None, row_bytes=120, min_rows=0, segments=tbl
-            )
+            p = Probe(path=None, row_bytes=120, min_rows=0, segments=tbl)
             p.enqueue(torch.tensor([0, 255, 256, 511, 512, 767, 999999]))
+            # ``close()`` deliberately does not wait for queued advice, so drain
+            # the pool before asserting on what the probe recorded.
+            p._pool.shutdown(wait=True)
             p.close()
             self.assertTrue(advised)
             self.assertEqual(len({fd for fd, _ in advised}), 3)  # one per shard
