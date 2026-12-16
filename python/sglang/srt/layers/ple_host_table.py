@@ -115,6 +115,10 @@ class PleSegmentTable:
                 raise ValueError("overlapping PLE table segments")
         self.segments = segments
         self.row_bytes = int(row_bytes)
+        # Host-side row reads (``gather_rows``) build one read-only view per
+        # segment on first use; both caches are keyed by segment index.
+        self._row_views: list[Optional[torch.Tensor]] = [None] * len(segments)
+        self._bounds: Optional[torch.Tensor] = None
 
     @property
     def row_start(self) -> int:
@@ -133,6 +137,80 @@ class PleSegmentTable:
         """Host address of row 0 *within each segment*, so the kernel's row
         offset is relative: ``base + (local_idx - bound) * row_bytes``."""
         return [s.addr for s in self.segments]
+
+    def segment_of_rows(self, rows: torch.Tensor) -> torch.Tensor:
+        """Segment index of each local row: ``count(bounds <= row) - 1``, the
+        lookup the gather kernel applies, vectorized. Rows below the first bound
+        come back as -1."""
+        if self._bounds is None:
+            self._bounds = torch.tensor(
+                [s.row_start for s in self.segments], dtype=torch.int64
+            )
+        return torch.searchsorted(self._bounds, rows.to(torch.int64), right=True) - 1
+
+    def row_view(self, index: int) -> torch.Tensor:
+        """Read-only ``[rows, row_bytes]`` uint8 view of segment ``index``.
+
+        The segment is a raw ``mmap(2)`` with ``PROT_READ`` and no Python buffer
+        object (``_mmap_readonly`` exists because ``mmap.mmap`` cannot reveal the
+        address of a ``PROT_READ`` mapping), so the window is opened from the
+        address through a ctypes array. Nothing writes through it: the mapping is
+        ``PROT_READ``, so a write takes SIGSEGV instead of touching the
+        checkpoint, and every use here is a read.
+        """
+        view = self._row_views[index]
+        if view is None:
+            seg = self.segments[index]
+            rows = seg.row_end - seg.row_start
+            buf = (ctypes.c_uint8 * (rows * self.row_bytes)).from_address(seg.addr)
+            view = torch.frombuffer(buf, dtype=torch.uint8).view(rows, self.row_bytes)
+            self._row_views[index] = view
+        return view
+
+    def gather_rows(self, rows: torch.Tensor, out: torch.Tensor) -> None:
+        """Write table row ``rows[i]`` into ``out[i]``, ``out`` being a
+        ``[rows.numel(), row_bytes]`` uint8 buffer filled in place.
+
+        A host-side read of a multi-file table needs this: the gather kernel can
+        pick one of 128 base pointers per row, a CPU copy cannot. Rows are
+        bucketed by segment and each non-empty bucket is one ``index_select``
+        out of that segment's view, so a segment with no requested row costs
+        nothing.
+        """
+        if rows.numel() == 0:
+            return
+        if (
+            out.ndim != 2
+            or out.shape[1] != self.row_bytes
+            or out.shape[0] < rows.numel()
+        ):
+            raise ValueError(
+                f"gather_rows needs a [{rows.numel()}, {self.row_bytes}] uint8 "
+                f"buffer, got {tuple(out.shape)} ({out.dtype})"
+            )
+        for index, taken in _rows_by_segment(self, rows):
+            if index < 0:
+                # Past the bounds check below, only a leading hole can reach
+                # here: no mapping covers these rows, so no read is possible.
+                raise ValueError(
+                    f"gather_rows: {taken.numel()} row(s) below the first "
+                    f"segment bound {self.segments[0].row_start}"
+                )
+            seg = self.segments[index]
+            local = rows[taken] - seg.row_start
+            # A checkpoint that left a hole between shards puts rows past the
+            # last bound in the last segment: that would silently read the wrong
+            # rows, hence the per-bucket check.
+            if int(local.min()) < 0 or int(local.max()) >= seg.row_end - seg.row_start:
+                raise ValueError(
+                    f"gather_rows: row outside segment {index} "
+                    f"(covers local rows [{seg.row_start}, {seg.row_end}), asked "
+                    f"[{int(local.min()) + seg.row_start}, "
+                    f"{int(local.max()) + seg.row_start}])"
+                )
+            out.index_copy_(
+                0, taken, torch.index_select(self.row_view(index), 0, local)
+            )
 
     def _segment_of(self, row: int) -> int:
         """Last segment whose bound is <= ``row`` (caller bounds-checks)."""
@@ -231,6 +309,30 @@ class PleSegmentTable:
                 os.posix_fadvise(s.fd, s.file_off, s.nbytes, advice)
             except OSError:
                 pass
+
+
+def _rows_by_segment(table: PleSegmentTable, rows: torch.Tensor):
+    """Yield ``(segment index, positions of its rows)`` for a table's local row
+    ids, in one pass over ``rows``.
+
+    Bucketing is a sort, not a mask per segment: a rank's table spans up to
+    ``split_ngram_parts`` mappings (512 by default, 128 at TP=4) and ``rows`` is
+    a whole prefill chunk, so re-testing every row for every segment would cost
+    as much as the host read it is meant to precede. The segment lookup is the
+    kernel's own (``segment_of_rows``), and a stable sort keeps each bucket in
+    the order the caller asked for. Rows below the first segment bound come back
+    under index -1; callers decide whether that is an error or nothing to do.
+    """
+    segment = table.segment_of_rows(rows)
+    order = torch.argsort(segment, stable=True)
+    ordered = segment[order]
+    new_bucket = torch.ones_like(ordered, dtype=torch.bool)
+    new_bucket[1:] = ordered[1:] != ordered[:-1]
+    starts = torch.nonzero(new_bucket).flatten().tolist()
+    segments = ordered[starts].tolist()
+    ends = starts[1:] + [rows.numel()]
+    for index, lo, hi in zip(segments, starts, ends):
+        yield index, order[lo:hi]
 
 
 def _read_safetensors_header(path: str) -> tuple[dict, int]:
@@ -435,6 +537,31 @@ class PleFilePrefetcher:
             pages = self.pages_for_rows(row_ids, self._row_bytes)
         self._pool.submit(self._advise, pages)
         return True
+
+    def note_hits(self, row_ids: torch.Tensor) -> None:
+        """Record that a gather touched these local rows, without advising them.
+
+        ``enqueue`` is otherwise the only writer of the per-segment recency
+        counters, and the staged host read never reaches it: the rows are read
+        here instead of being faulted from inside the kernel. Without this note
+        ``PleFileRssTrimmer``'s LRU mode keeps ranking segments by whatever the
+        startup prefetch left and evicts what the last prefill just read.
+        """
+        if not self._hit_cycle or self._segments is None:
+            return
+        rows = row_ids.detach().to("cpu", torch.int64)
+        # Same coverage filter ``segments_for_rows`` applies: a row past the last
+        # segment (a short trailing shard) belongs to no mapping, and crediting
+        # it to the last one would keep the segment the trimmer is about to drop
+        # looking hot.
+        covered = (rows >= self._segments.row_start) & (rows < self._segments.row_end)
+        segments = self._segments.segment_of_rows(rows[covered])
+        touched = segments[segments >= 0].unique().tolist()
+        if not touched:
+            return
+        self._cycle += 1
+        for index in touched:
+            self._hit_cycle[index] = self._cycle
 
     def hit_cycles(self) -> list:
         """Per-segment last-touch counter (0 = never seen by a gather)."""
@@ -981,7 +1108,9 @@ def _device_attribute(attribute: int, device_index: int) -> Optional[int]:
     return None
 
 
-def advise_rows_willneed(fd: int, rows: torch.Tensor, row_bytes: int) -> int:
+def advise_rows_willneed(
+    fd: int, rows: torch.Tensor, row_bytes: int, base_off: int = 0
+) -> int:
     """Queue the page-cache reads of ``rows`` of the file-backed table open as ``fd``
     and return once they are queued: ``posix_fadvise(WILLNEED)``, one call per run
     of adjacent pages.
@@ -991,11 +1120,15 @@ def advise_rows_willneed(fd: int, rows: torch.Tensor, row_bytes: int) -> int:
     4 KiB read from storage, one after another. Advised first, the reads are in flight
     together and the copy finds the rows in the page cache. Advisory: returns the number
     of pages advised, and stops at the first call that fails.
+
+    ``rows`` are counted from ``base_off`` bytes into the file, which is how a table
+    split over several files reuses this helper (see
+    ``advise_segment_rows_willneed``): one fd, and thus one call group, per file.
     """
     global _WILLNEED_FAILED
     if rows.numel() == 0:
         return 0
-    first = rows.to(torch.int64) * row_bytes
+    first = base_off + rows.to(torch.int64) * row_bytes
     pages = torch.cat(
         [first >> _PAGE_SHIFT, (first + row_bytes - 1) >> _PAGE_SHIFT]
     ).unique(sorted=True)
@@ -1019,6 +1152,33 @@ def advise_rows_willneed(fd: int, rows: torch.Tensor, row_bytes: int) -> int:
                 )
             break
         advised += count
+    return advised
+
+
+def advise_segment_rows_willneed(table: PleSegmentTable, rows: torch.Tensor) -> int:
+    """Queue the page-cache reads of ``rows`` of a segment table; returns the
+    number of pages advised.
+
+    ``posix_fadvise`` takes one file descriptor, so a table spread over 128 shard
+    files needs one call group per file: the rows are bucketed by segment with the
+    gather kernel's own lookup, shifted into each shard's byte range, and coalesced
+    into page runs by ``advise_rows_willneed``. Advisory, like that helper.
+    """
+    if rows.numel() == 0:
+        return 0
+    advised = 0
+    for index, taken in _rows_by_segment(table, rows):
+        if index < 0:
+            # No file holds these rows, so there is nothing to queue; unlike
+            # ``gather_rows`` an unreadable row is not an error while advising.
+            continue
+        seg = table.segments[index]
+        advised += advise_rows_willneed(
+            seg.fd,
+            rows[taken] - seg.row_start,
+            table.row_bytes,
+            base_off=seg.file_off,
+        )
     return advised
 
 
