@@ -338,6 +338,19 @@ def handle_kv4_compatibility(server_args: Any) -> None:
 
     cfg = resolving_view(server_args)
 
+    if "fp4_e4m3_block16" in (
+        cfg.kv_cache_dtype,
+        cfg.speculative_draft_kv_cache_dtype,
+    ):
+        from sglang.srt.layers.attention.qsa.config import is_qwen_qsa
+
+        if not is_qwen_qsa(model_config_of(server_args).hf_config):
+            raise ValueError(
+                "--kv-cache-dtype=fp4_e4m3_block16 is only read by the compressed "
+                "QSA backend (Qwen4-Exp)."
+            )
+        return
+
     if cfg.speculative_draft_kv_cache_dtype == "nvfp4":
         _handle_nvfp4_draft_kv_cache(cfg, server_args)
 

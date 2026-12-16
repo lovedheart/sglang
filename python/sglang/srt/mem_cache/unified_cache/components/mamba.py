@@ -299,6 +299,11 @@ class MambaComponent(TreeComponent):
         if src_index is None:
             # A source from an earlier match of an unadmitted request may have
             # been evicted and its slot reused since; never carry it over.
+            req = params.req
+            if req is not None and req.kv.mamba_cow_src_index is not None:
+                req.kv.mamba_cow_src_index = None
+                # The slot kept from that match never received its copy.
+                req.kv.mamba_needs_clear = req.kv.holds_mamba
             if params.req is not None:
                 self._stage_cow_source(params.req, None, False)
             return result
