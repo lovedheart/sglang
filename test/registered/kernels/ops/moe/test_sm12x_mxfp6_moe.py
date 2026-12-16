@@ -212,3 +212,101 @@ def test_run_moe_mxfp6_prefill_vs_reference(mxfp8_act):
             acc[t] += inter @ w2[e * H : (e + 1) * H].t() * float(wts[t, j])
     rel = (out.double() - acc).norm() / acc.norm()
     assert rel < 5e-3, f"mxfp8_act={mxfp8_act}: rel={rel:.3e}"
+
+
+class TestPrewarm:
+    """``prewarm_sm12x_mxfp6`` (called from the nvfp4 method right after a
+    layer's MXFP6 payload attaches) must launch each reachable Triton CFG once,
+    be idempotent per (payload, flags), stay silent off CUDA, and never raise:
+    the first real forward stays the authoritative error path."""
+
+    def _layer(self, device="cuda", topk=TOPK):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.moe.moe_runner.sm12x_nvfp4_bf16 import (
+            _MXFP6_PREWARMED,
+        )
+
+        g = torch.Generator(device=DEV).manual_seed(13)
+        src13 = torch.randn(
+            E * 2 * I, H, generator=g, device=DEV
+        )  # real payload bytes even for the meta case
+        src2 = torch.randn(E * H, I, generator=g, device=DEV)
+        layer = SimpleNamespace()
+        layer.mxfp6_w13 = quantize_mxfp6(src13)
+        layer.mxfp6_w2 = quantize_mxfp6(src2)
+        layer._sm12x_mxfp6_shapes = ((E, 2 * I, H // 2), (E, H, I // 2))
+        layer.moe_runner_config = SimpleNamespace(
+            top_k=topk, is_gated=True, num_fused_shared_experts=0
+        )
+        if device != "cuda":
+            layer.mxfp6_w13 = (
+                [p.to(device) for p in layer.mxfp6_w13[0]],
+                layer.mxfp6_w13[1].to(device),
+            )
+            layer.mxfp6_w2 = (
+                [p.to(device) for p in layer.mxfp6_w2[0]],
+                layer.mxfp6_w2[1].to(device),
+            )
+        key = (
+            layer.mxfp6_w2[1].device.index,
+            tuple(layer.mxfp6_w13[1].shape),
+            tuple(layer.mxfp6_w2[1].shape),
+            topk,
+            0,
+            True,
+        )
+        _MXFP6_PREWARMED.discard(key)
+        return layer, key
+
+    def test_prewarm_covers_reachable_cfgs_once(self, monkeypatch):
+        import sglang.kernels.ops.moe.sm12x_mxfp6_moe as kmod
+        import sglang.srt.layers.moe.moe_runner.sm12x_nvfp4_bf16 as runner_mod
+        from sglang.srt.environ import envs
+
+        layer, key = self._layer()
+        seen = []
+        real = kmod.run_moe_mxfp6
+
+        def counting(x, ids, wts, w13, w2, **kw):
+            seen.append((x.shape[0], kw["prefill"]))
+            return real(x, ids, wts, w13, w2, **kw)
+
+        monkeypatch.setattr(kmod, "run_moe_mxfp6", counting)
+        with (
+            envs.SGLANG_SM12X_MXFP6_W6A8_PREFILL_MIN_TOKENS.override(0),
+            envs.SGLANG_SM12X_MXFP6_USE_MXFP8_ACT.override(True),
+        ):
+            runner_mod.prewarm_sm12x_mxfp6(layer)
+            # min<=1: t=1 already runs the prefill decode CFG, so only the
+            # decode and the wide-BK prefill launches; t=33 must not be a
+            # decode-size repeat.
+            assert seen == [(1, True), (33, True)], seen
+            assert key in runner_mod._MXFP6_PREWARMED
+            runner_mod.prewarm_sm12x_mxfp6(layer)
+            assert len(seen) == 2, "a warmed geometry+flag pair must not launch again"
+        runner_mod._MXFP6_PREWARMED.discard(key)
+
+    def test_prewarm_is_a_noop_off_cuda(self, monkeypatch):
+        import sglang.kernels.ops.moe.sm12x_mxfp6_moe as kmod
+        import sglang.srt.layers.moe.moe_runner.sm12x_nvfp4_bf16 as runner_mod
+
+        def boom(*a, **k):
+            raise AssertionError("meta-device prewarm must not launch")
+
+        monkeypatch.setattr(kmod, "run_moe_mxfp6", boom)
+        layer, key = self._layer(device="meta")
+        runner_mod.prewarm_sm12x_mxfp6(layer)
+        assert key not in runner_mod._MXFP6_PREWARMED
+
+    def test_prewarm_swallows_a_kernel_failure(self, monkeypatch):
+        import sglang.kernels.ops.moe.sm12x_mxfp6_moe as kmod
+        import sglang.srt.layers.moe.moe_runner.sm12x_nvfp4_bf16 as runner_mod
+
+        def boom(*a, **k):
+            raise RuntimeError("simulated compile/launch failure")
+
+        monkeypatch.setattr(kmod, "run_moe_mxfp6", boom)
+        layer, key = self._layer()
+        runner_mod.prewarm_sm12x_mxfp6(layer)  # must not raise
+        assert key not in runner_mod._MXFP6_PREWARMED

@@ -292,6 +292,81 @@ def _run_sm12x_mxfp6(hidden, topk_ids, topk_weights, quant_info):
     return StandardCombineInput(hidden_states=out)
 
 
+# MXFP6 payload geometries already prewarmed: (device index, w13 scale shape,
+# w2 scale shape, top_k, min-prefill threshold, mxfp8-act flag). The flag pair
+# is part of the key because it selects a different Triton CFG.
+_MXFP6_PREWARMED: set[tuple] = set()
+
+
+def prewarm_sm12x_mxfp6(layer: torch.nn.Module) -> None:
+    """Pay the MXFP6 arm's Triton JIT costs at weight-attach time.
+
+    ``run_moe_mxfp6`` picks one CFG per (prefill, mxfp8_act, t<=32) branch and
+    Triton compiles each CFG independently, so an unwarmed branch lands its
+    compile on the first request that reaches it. This launches each branch
+    the env flags make reachable -- once on a zero-filled [t, H] activation
+    (the weights are the real attached payload; junk activations can only
+    produce junk output, which is discarded). Like the W5A8 prewarm it never
+    raises: the first real forward is still the authoritative error path.
+    """
+    w13 = getattr(layer, "mxfp6_w13", None)
+    w2 = getattr(layer, "mxfp6_w2", None)
+    if w13 is None or w2 is None:
+        return
+    dev = w2[1].device
+    if dev.type != "cuda":
+        return
+    topk = layer.moe_runner_config.top_k
+    if topk < 1:
+        return
+    min_prefill = envs.SGLANG_SM12X_MXFP6_W6A8_PREFILL_MIN_TOKENS.get()
+    mxfp8_act = envs.SGLANG_SM12X_MXFP6_USE_MXFP8_ACT.get()
+    key = (
+        dev.index,
+        tuple(w13[1].shape),
+        tuple(w2[1].shape),
+        topk,
+        min_prefill,
+        mxfp8_act,
+    )
+    if key in _MXFP6_PREWARMED:
+        return
+    from sglang.kernels.ops.moe.sm12x_mxfp6_moe import run_moe_mxfp6
+
+    _, h, i2 = layer._sm12x_mxfp6_shapes[1]
+    try:
+        # Each (t, prefill) below is a pair the runner itself would choose:
+        #   t=1:   decode bucket -- W6A16 if a threshold suppresses prefill
+        #          at decode sizes, else the W6A8/MX8 decode CFG.
+        #   t=32:  the prefill decode CFG, reachable only when 1 < min <= 32
+        #          (below that, t=1 already ran this branch).
+        #   t=33:  the wide-BK prefill CFG; the t<=32 test is all that
+        #          distinguishes it, so 33 compiles what any larger prefill
+        #          would, without allocating a min_prefill-sized activation.
+        launches = [(1, min_prefill <= 1)]
+        if 1 < min_prefill <= 32:
+            launches.append((32, True))
+        launches.append((33, True))
+        for t, prefill in launches:
+            run_moe_mxfp6(
+                torch.zeros(t, h, dtype=torch.bfloat16, device=dev),
+                torch.zeros(t, topk, dtype=torch.int32, device=dev),
+                torch.ones(t, topk, dtype=torch.float32, device=dev),
+                w13,
+                w2,
+                inter=i2 * 2,
+                prefill=prefill,
+                mxfp8_act=mxfp8_act,
+            )
+        torch.cuda.synchronize(dev)
+    except Exception:  # noqa: BLE001 - warm-up only; forward re-raises for real
+        logger.warning(
+            "sm12x_mxfp6 prewarm failed (forward will retry the path)", exc_info=True
+        )
+        return
+    _MXFP6_PREWARMED.add(key)
+
+
 def _pad_rows(x: torch.Tensor, rows: int, dtype: torch.dtype, pad_value: float):
     """Cast to ``dtype`` and pad to ``rows`` total rows along dim 0."""
     if x.shape[0] == rows:

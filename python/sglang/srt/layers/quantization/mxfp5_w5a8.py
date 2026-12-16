@@ -592,6 +592,14 @@ class Mxfp5W5A8MoEMethod(FusedMoEMethodBase):
         layer.register_parameter("w2_weight_scale_2", w2_global)
         set_weight_attrs(w2_global, {"weight_loader": _discard_weight})
 
+        # Pay the cubin/Triton JIT costs here rather than on the first
+        # prefill (idempotent per payload geometry; no-op off CUDA).
+        from sglang.srt.layers.moe.moe_runner.sm12x_mxfp5 import (
+            prewarm_sm12x_w5a8,
+        )
+
+        prewarm_sm12x_w5a8(layer)
+
     def _requant_from_bf16(self, layer: torch.nn.Module, layer_id: int) -> None:
         """Fill the packed payload and ue8m0 scales from a BF16 checkpoint.
 

@@ -3572,6 +3572,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         The gate/up global-scale fold is in ``_sm12x_global_scales``.
         """
         if self._maybe_attach_sm12x_mxfp6(layer):
+            # Payload is live (baked read or requant done): compile the
+            # reachable Triton CFGs now, not on the first request.
+            from sglang.srt.layers.moe.moe_runner.sm12x_nvfp4_bf16 import (
+                prewarm_sm12x_mxfp6,
+            )
+
+            prewarm_sm12x_mxfp6(layer)
             return
         hybrid = (
             envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get() > 0

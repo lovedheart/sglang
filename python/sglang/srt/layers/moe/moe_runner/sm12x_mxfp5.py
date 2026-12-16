@@ -22,6 +22,7 @@ exactly as 2^(e8-127) in the kernel's fp32 flush.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -32,6 +33,8 @@ from sglang.srt.layers.moe.moe_runner.base import (
     MoeRunnerConfig,
     register_fused_func,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from sglang.srt.layers.moe.token_dispatcher.standard import (
@@ -54,6 +57,76 @@ class Sm12xW5A8MoeQuantInfo(MoeQuantInfo):
     w13_e8: torch.Tensor  # uint8 [E, 2I/32, H/32]
     w2: torch.Tensor  # uint8 [E, H, 5I/8]
     w2_e8: torch.Tensor  # uint8 [E, H/32, I/32]
+
+
+# Payload geometries already prewarmed, per CUDA device: (device index, w13
+# shape, w2 shape, top_k). Heterogeneous MoE models arm layers of different
+# shapes; each pays its own (small) first-launch cost once.
+_PREWARMED: set[tuple] = set()
+
+
+def prewarm_sm12x_w5a8(layer: torch.nn.Module) -> None:
+    """Pay the W5A8 first-launch costs at arm time, not on the first request.
+
+    The first fused call in a process builds the JIT host wrapper around the
+    embedded cubin (``load_jit``, nvcc-cached on disk), runs
+    ``cuModuleLoadData``, and Triton-compiles the four activation kernels;
+    together that is multi-second on a cold cache and it lands inside the
+    first prefill. This runs one 1-token forward over the layer's freshly
+    created (unfilled) payload -- zeros with ue8m0 scale 1.0 -- so the
+    compilations and the module load happen during weight setup and the
+    garbage never escapes (the loader/requant overwrites the payload before
+    any real forward reads it).
+
+    Never raises: a cubin that cannot load here will raise with the
+    authoritative message from :func:`_module` on the first real forward.
+    """
+    w13 = layer.w13_weight
+    if w13.device.type != "cuda":
+        return  # meta-device construction or CPU test: nothing to JIT
+    topk = layer.moe_runner_config.top_k
+    if topk < 1:
+        return
+    key = (w13.device.index, tuple(w13.shape), tuple(layer.w2_weight.shape), topk)
+    if key in _PREWARMED:
+        return
+    from sglang.kernels.ops.moe.sm12x_w5a8_moe import is_sm12x_w5a8_available
+
+    if not is_sm12x_w5a8_available():
+        return  # first real forward reports the actual reason
+    try:
+        h = layer.w2_weight.shape[1]
+        cfg = layer.moe_runner_config
+        quant_info = Sm12xW5A8MoeQuantInfo(
+            w13=w13,
+            w13_e8=layer.w13_weight_scale_e8,
+            w2=layer.w2_weight,
+            w2_e8=layer.w2_weight_scale_e8,
+        )
+        from sglang.srt.layers.moe.token_dispatcher.standard import (
+            StandardDispatchOutput,
+        )
+        from sglang.srt.layers.moe.topk import StandardTopKOutput
+
+        dispatch = StandardDispatchOutput(
+            hidden_states=torch.zeros(1, h, dtype=torch.bfloat16, device=w13.device),
+            hidden_states_scale=None,
+            topk_output=StandardTopKOutput(
+                topk_weights=torch.ones(
+                    1, topk, dtype=torch.float32, device=w13.device
+                ),
+                topk_ids=torch.zeros(1, topk, dtype=torch.int32, device=w13.device),
+                router_logits=None,
+            ),
+        )
+        fused_experts_none_to_sm12x_w5a8(dispatch, quant_info, cfg)
+        torch.cuda.synchronize(w13.device)
+    except Exception:  # noqa: BLE001 - warm-up only; forward re-raises for real
+        logger.warning(
+            "sm12x_mxfp5 prewarm failed (forward will retry the path)", exc_info=True
+        )
+        return
+    _PREWARMED.add(key)
 
 
 @register_fused_func("none", "sm12x_mxfp5")

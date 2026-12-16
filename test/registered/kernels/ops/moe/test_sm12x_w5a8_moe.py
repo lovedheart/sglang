@@ -1336,3 +1336,95 @@ class TestRequantBackend:
         packed64, scale64 = quantize_w5a8(w.double())
         assert torch.equal(packed32, packed64)
         assert torch.equal(scale32, scale64)
+
+
+class TestPrewarm:
+    """``prewarm_sm12x_w5a8`` (called from the W5A8 method's create_weights)
+    must pay the cubin-load + Triton-compile cost on an unfilled payload, be
+    idempotent per geometry, and never raise: the first real forward is still
+    the authoritative error path."""
+
+    # Satisfies the cubin band: K%128==0, 5K/8 % 16 == 0, N%32==0.
+    E, H, I, TOPK = 16, 256, 256, 8
+
+    def _layer(self, device):
+        from types import SimpleNamespace
+
+        from sglang.srt.layers.moe.moe_runner.sm12x_mxfp5 import _PREWARMED
+
+        e, h, i = self.E, self.H, self.I
+        layer = SimpleNamespace()
+        layer.w13_weight = torch.zeros(
+            e, 2 * i, 5 * h // 8, dtype=torch.uint8, device=device
+        )
+        layer.w13_weight_scale_e8 = torch.full(
+            (e, 2 * i // 32, h // 32), 127, dtype=torch.uint8, device=device
+        )
+        layer.w2_weight = torch.zeros(
+            e, h, 5 * i // 8, dtype=torch.uint8, device=device
+        )
+        layer.w2_weight_scale_e8 = torch.full(
+            (e, h // 32, i // 32), 127, dtype=torch.uint8, device=device
+        )
+        layer.moe_runner_config = MoeRunnerConfig(
+            num_experts=e,
+            hidden_size=h,
+            intermediate_size_per_partition=i,
+            top_k=self.TOPK,
+            num_fused_shared_experts=0,
+            activation="silu",
+            is_gated=True,
+        )
+        key = (
+            layer.w13_weight.device.index,
+            tuple(layer.w13_weight.shape),
+            tuple(layer.w2_weight.shape),
+            self.TOPK,
+        )
+        _PREWARMED.discard(key)
+        return layer, key
+
+    def test_prewarm_warms_once_per_geometry(self, monkeypatch):
+        import sglang.srt.layers.moe.moe_runner.sm12x_mxfp5 as runner_mod
+
+        layer, key = self._layer("cuda")
+        calls = []
+        real = runner_mod.fused_experts_none_to_sm12x_w5a8
+
+        def counting(*args, **kwargs):
+            calls.append(1)
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(runner_mod, "fused_experts_none_to_sm12x_w5a8", counting)
+        runner_mod.prewarm_sm12x_w5a8(layer)
+        assert len(calls) == 1, "the 1-token warmup forward did not run"
+        assert key in runner_mod._PREWARMED
+        runner_mod.prewarm_sm12x_w5a8(layer)
+        assert len(calls) == 1, "a warmed geometry must not launch again"
+        runner_mod._PREWARMED.discard(key)
+
+    def test_prewarm_is_a_noop_off_cuda(self):
+        from sglang.srt.layers.moe.moe_runner.sm12x_mxfp5 import (
+            _PREWARMED,
+            prewarm_sm12x_w5a8,
+        )
+
+        layer, key = self._layer("meta")
+        prewarm_sm12x_w5a8(layer)  # meta-device construction must not JIT
+        assert key not in _PREWARMED
+
+    def test_prewarm_swallows_a_kernel_failure(self, monkeypatch):
+        import sglang.kernels.ops.moe.sm12x_w5a8_moe as kmod
+        import sglang.srt.layers.moe.moe_runner.sm12x_mxfp5 as runner_mod
+
+        layer, key = self._layer("cuda")
+        monkeypatch.setattr(kmod, "is_sm12x_w5a8_available", lambda: False)
+        runner_mod.prewarm_sm12x_w5a8(layer)  # must not raise
+        assert key not in runner_mod._PREWARMED
+
+        monkeypatch.setattr(kmod, "is_sm12x_w5a8_available", lambda: True)
+        monkeypatch.setattr(
+            kmod, "w5a8_group_prep", lambda *a, **k: (_ for _ in ()).throw(RuntimeError)
+        )
+        runner_mod.prewarm_sm12x_w5a8(layer)  # broken pipeline: still no raise
+        assert key not in runner_mod._PREWARMED
