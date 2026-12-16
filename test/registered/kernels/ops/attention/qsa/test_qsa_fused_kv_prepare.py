@@ -347,7 +347,16 @@ def test_block_indices_expand_on_attention_fallback(monkeypatch):
     marker = object()
 
     def attention(
-        q, k, v, layer, batch, metadata, indices, trtllm, gathered_rows=False
+        q,
+        k,
+        v,
+        layer,
+        batch,
+        metadata,
+        indices,
+        trtllm,
+        kv_scales=None,
+        gathered_rows=False,
     ):
         assert not gathered_rows
         torch.testing.assert_close(indices, expected, rtol=0, atol=0)
