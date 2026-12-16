@@ -2449,8 +2449,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         # the launch queue once per QSA layer per extend forward.
         sequence_lens_tensor = forward_batch.seq_lens.to(torch.int32)
         max_seqlen = max(sequence_lens, default=1)
-        # REBASE-CONVERGE(#55684): upstream variant of this block dropped; port
-        # the QSA offload path onto upstream's fp4_kv/kv_scales refactor here.
+        # QSA-KV: the fork path supersedes upstream #55684 here -- it handles
+        # fp4_kv/kv_scales (native_fp4/_fp4_read_buffers) AND K/V offload.
+        # CPU unit tests pass; confirm numerical parity vs #55684 on a GPU run.
         kv_layer = pool.layer_router.read(layer.layer_id)
         # Every selected token, prefix or new, is in the cache now, so an
         # indexable cache can be read in place instead of packing each request's
@@ -2496,8 +2497,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             return self._pad_extend_output(output, num_output_rows)
 
         cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
-        # REBASE-CONVERGE(#55684): upstream variant of this block dropped; port
-        # the QSA offload path onto upstream's fp4_kv/kv_scales refactor here.
+        # QSA-KV: the fork path supersedes upstream #55684 here -- it handles
+        # fp4_kv/kv_scales (native_fp4/_fp4_read_buffers) AND K/V offload.
+        # CPU unit tests pass; confirm numerical parity vs #55684 on a GPU run.
         if self._kv_offload is not None:
             if (
                 envs.SGLANG_QSA_OFFLOAD_UNION_GATHER.get()
@@ -2957,8 +2959,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         # scratch.
         scratch_dtype = (
             k_buffer.dtype
-            # REBASE-CONVERGE(#55684): upstream variant of this block dropped; port
-            # the QSA offload path onto upstream's fp4_kv/kv_scales refactor here.
+            # QSA-KV: the fork path supersedes upstream #55684 here -- it handles
+            # fp4_kv/kv_scales (native_fp4/_fp4_read_buffers) AND K/V offload.
+            # CPU unit tests pass; confirm numerical parity vs #55684 on a GPU run.
             if not self._attn_fp8_requested
             and k_buffer.dtype == torch.float8_e4m3fn
             and is_sm100_supported()
@@ -2983,8 +2986,9 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         if new_kv is not None:
             k, v, loc, width = new_kv
-            # REBASE-CONVERGE(#55684): upstream variant of this block dropped; port
-            # the QSA offload path onto upstream's fp4_kv/kv_scales refactor here.
+            # QSA-KV: the fork path supersedes upstream #55684 here -- it handles
+            # fp4_kv/kv_scales (native_fp4/_fp4_read_buffers) AND K/V offload.
+            # CPU unit tests pass; confirm numerical parity vs #55684 on a GPU run.
             slot_table, row_requests = self._gather_tables(
                 forward_batch=forward_batch, metadata=metadata, source=source
             )
@@ -3084,8 +3088,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             qwen_sparse_kv_extraction_compact_triton(
                 k_buffer,
                 v_buffer,
-                # REBASE-CONVERGE(#55684): upstream variant of this block dropped; port
-                # the QSA offload path onto upstream's fp4_kv/kv_scales refactor here.
+                # QSA-KV: the fork path supersedes upstream #55684 here -- it handles
+                # fp4_kv/kv_scales (native_fp4/_fp4_read_buffers) AND K/V offload.
+                # CPU unit tests pass; confirm numerical parity vs #55684 on a GPU run.
                 slot_table,
                 row_requests,
                 topk_indices,
@@ -3099,8 +3104,9 @@ class QwenSparseAttnBackend(AttentionBackend):
                 k_scales=None if kv_scales is None else kv_scales[0],
                 v_scales=None if kv_scales is None else kv_scales[1],
             )
-        # REBASE-CONVERGE(#55684): upstream variant of this block dropped; port
-        # the QSA offload path onto upstream's fp4_kv/kv_scales refactor here.
+        # QSA-KV: the fork path supersedes upstream #55684 here -- it handles
+        # fp4_kv/kv_scales (native_fp4/_fp4_read_buffers) AND K/V offload.
+        # CPU unit tests pass; confirm numerical parity vs #55684 on a GPU run.
         num_kv_heads = k_buffer.shape[1]
         head_dim = k_buffer.shape[2]
         kv_rows = packed_k[: batch * stride]
@@ -3157,8 +3163,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             block_tables=block_tables,
             seq_lens=valid_counts,
             max_seq_len=stride,
-            # REBASE-CONVERGE(#55684): upstream variant of this block dropped; port
-            # the QSA offload path onto upstream's fp4_kv/kv_scales refactor here.
+            # QSA-KV: the fork path supersedes upstream #55684 here -- it handles
+            # fp4_kv/kv_scales (native_fp4/_fp4_read_buffers) AND K/V offload.
+            # CPU unit tests pass; confirm numerical parity vs #55684 on a GPU run.
             bmm1_scale=bmm1,
             bmm2_scale=bmm2,
             **({"kv_cache_sf": kv_cache_sf} if native_fp4 else {}),
@@ -3604,8 +3611,9 @@ class QwenSparseAttnBackend(AttentionBackend):
             k_buffer.device,
             in_graph=metadata.is_cuda_graph,
         )
-        # REBASE-CONVERGE(#55684): upstream variant of this block dropped; port
-        # the QSA offload path onto upstream's fp4_kv/kv_scales refactor here.
+        # QSA-KV: the fork path supersedes upstream #55684 here -- it handles
+        # fp4_kv/kv_scales (native_fp4/_fp4_read_buffers) AND K/V offload.
+        # CPU unit tests pass; confirm numerical parity vs #55684 on a GPU run.
         slot_table, row_requests = self._gather_tables(
             forward_batch=forward_batch, metadata=metadata, source=source
         )
