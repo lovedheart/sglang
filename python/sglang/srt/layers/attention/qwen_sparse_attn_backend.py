@@ -3048,7 +3048,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 size, dtype=torch.uint8, device=device
             )
         output = trtllm_decode(
-            query=query,
+            query=q.contiguous(),
             kv_cache=(kc, vc),
             workspace_buffer=self._trtllm_workspace,
             block_tables=block_tables,
@@ -3479,7 +3479,7 @@ class QwenSparseAttnBackend(AttentionBackend):
         packed_k, packed_v = self._get_fa2_scratch(
             scratch_capacity,
             k_buffer.shape[1],
-            k_buffer.shape[2] * (1 if kv_scales is None else 2),
+            k_buffer.shape[2],
             q.dtype,
             k_buffer.device,
             in_graph=metadata.is_cuda_graph,
