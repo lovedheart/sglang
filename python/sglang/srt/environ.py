@@ -1762,12 +1762,13 @@ class Envs:
     # SGLANG_SM12X_BF16_SRC.
     SGLANG_SM12X_MXFP6_LAYERS = EnvStr(None)
     # Same, for the W5A8 / MXFP5 arm (E2M2 weights + e4m3 activations): which
-    # layers build their packed payload from BF16 on the fly.  Unset disables
-    # the arm; an empty value covers every MoE layer (unlike the MXFP6 list
-    # above, which needs at least one id).  Requires SGLANG_SM12X_BF16_SRC.
+    # layers build their packed payload from BF16 on the fly.  Unset *or* empty
+    # disables the arm -- every layer then keeps the served checkpoint's own
+    # layout; an id list selects the layers (unlike nothing else, an empty
+    # value never means "every layer").  Requires SGLANG_SM12X_BF16_SRC.
     # Works under --quantization mxfp5_w5a8 and, listing ids, under a
     # sm12x_nvfp4_bf16 model, where each listed layer takes the W5A8 kernels
-    # while the rest keep NVFP4.  A layer listed in both arms is an error.
+    # while the rest keep NVFP4.  A layer named by id in both arms is an error.
     SGLANG_SM12X_MXFP5_LAYERS = EnvStrWithAlias(
         None, deprecated_name="SGLANG_SM12X_W5A8_LAYERS"
     )

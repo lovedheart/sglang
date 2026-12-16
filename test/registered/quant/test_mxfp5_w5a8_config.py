@@ -236,6 +236,36 @@ class TestMxfp5HostRoute(CustomTestCase):
         self.assertIn("SGLANG_SM12X_MXFP5_LAYERS", msg)
         self.assertIn("SGLANG_SM12X_MXFP6_LAYERS", msg)
 
+    def test_empty_w5a8_list_selects_no_layer(self):
+        # The empty value means "off" (every layer keeps the checkpoint
+        # layout), so it must arm nothing even while MXFP6 names layers --
+        # the old contract (empty = every MoE layer) collided with every
+        # MXFP6 list and forced both envs to be set.
+        want, got = self._route("model.layers.5.mlp.experts", mxfp5="", mxfp6="6,7")
+        self.assertIs(got, want)
+        self.assertNotIsInstance(got, Mxfp5W5A8MoEMethod)
+        _, m6_layer = self._route("model.layers.6.mlp.experts", mxfp5="", mxfp6="6,7")
+        self.assertIs(m6_layer, m6_layer)  # MXFP6 side unaffected by the W5A8 list
+        self.assertEqual(m6_layer.mxfp6_env_layer_id, 6)
+
+    def test_empty_w5a8_list_never_conflicts_with_a_baked_mxfp6_layer(self):
+        from sglang.srt.layers.quantization import modelopt_quant as mq
+        from sglang.srt.layers.quantization import mxfp5_w5a8 as m5
+
+        method = self._HostMethod()
+        method.mxfp6_baked_layer_id = 6
+        with (
+            patch.object(envs.SGLANG_SM12X_MXFP5_LAYERS, "get", return_value=""),
+            patch.object(envs.SGLANG_SM12X_MXFP6_LAYERS, "get", return_value=""),
+            patch.object(envs.SGLANG_SM12X_BF16_SRC, "get", return_value=self.SRC),
+            patch.object(
+                m5, "get_platform", return_value=SimpleNamespace(is_sm120=True)
+            ),
+        ):
+            self.assertIs(
+                mq._tag_sm12x_moe_method(method, "model.layers.6.mlp.experts"), method
+            )
+
     def test_no_bf16_source_leaves_the_layer_to_the_host(self):
         from sglang.srt.layers.quantization import modelopt_quant as mq
         from sglang.srt.layers.quantization import mxfp5_w5a8 as m5
@@ -534,7 +564,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
 
         with (
             envs.SGLANG_SM12X_BF16_SRC.override(""),
-            envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+            envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
         ):
             self.assertEqual(_w5a8_requant_layer_id("model.layers.0.mlp.experts"), -1)
 
@@ -569,7 +599,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             self._create(method, layer)
             with (
                 envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
             ):
                 method.process_weights_after_loading(layer)
             packed, _ = quantize_w5a8(
@@ -647,7 +677,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
         from sglang.srt.layers.quantization import modelopt_quant
 
         with (
-            envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+            envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
             envs.SGLANG_SM12X_BF16_SRC.override("/unused"),
         ):
             self.assertEqual(_w5a8_requant_layer_id("mtp.layers.0.experts"), -1)
@@ -715,7 +745,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
                 self._create(method, layer)
                 with (
                     envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                    envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                    envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
                 ):
                     with self.assertRaises(RuntimeError):
                         method.process_weights_after_loading(layer)
@@ -730,8 +760,15 @@ class TestMxfp5W5A8Requant(CustomTestCase):
                 self.assertEqual(
                     _w5a8_requant_layer_id("model.layers.1.mlp.experts"), -1
                 )
-            # An empty list covers every MoE layer; a non-empty one only its ids.
+            # An unset or empty list selects no layer (the checkpoint layout
+            # stays); a non-empty one names ids. An empty value must never
+            # arm every layer -- that was the old contract and the source of
+            # the "must set both lists" bug.
             with envs.SGLANG_SM12X_MXFP5_LAYERS.override(""):
+                self.assertEqual(
+                    _w5a8_requant_layer_id("model.layers.1.mlp.experts"), -1
+                )
+            with envs.SGLANG_SM12X_MXFP5_LAYERS.override("1"):
                 self.assertEqual(
                     _w5a8_requant_layer_id("model.layers.1.mlp.experts"), 1
                 )
@@ -749,7 +786,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
                     _w5a8_requant_layer_id("model.layers.2.mlp.experts"), -1
                 )
         with envs.SGLANG_SM12X_BF16_SRC.override(None):
-            with envs.SGLANG_SM12X_MXFP5_LAYERS.override(""):
+            with envs.SGLANG_SM12X_MXFP5_LAYERS.override("1"):
                 self.assertEqual(
                     _w5a8_requant_layer_id("model.layers.1.mlp.experts"), -1
                 )
@@ -770,7 +807,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
         # The gate is evaluated in create_weights, exactly as at load time.
         with (
             envs.SGLANG_SM12X_BF16_SRC.override(self.src),
-            envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+            envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
         ):
             method.create_weights(
                 layer=layer,
@@ -800,7 +837,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
                 self._create(method, layer)
                 with (
                     envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                    envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                    envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
                 ):
                     method.process_weights_after_loading(layer)
                 filled[spelling] = [
@@ -833,7 +870,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
                 self._create(method, layer)
                 with (
                     envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                    envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                    envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
                 ):
                     method.process_weights_after_loading(layer)
                 filled[spelling] = [
@@ -894,7 +931,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             self._create(method, layer)
             with (
                 envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
                 mock.patch.object(mxfp5_w5a8.ExpertSource, "matrix", spy),
             ):
                 method.process_weights_after_loading(layer)
@@ -945,7 +982,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             self._create(method, layer)
             with (
                 envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
             ):
                 with self.assertRaises(RuntimeError) as ctx:
                     method.process_weights_after_loading(layer)
@@ -971,7 +1008,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             self._create(method, layer)
             with (
                 envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
                 self.assertRaises(RuntimeError) as ctx,
             ):
                 method.process_weights_after_loading(layer)
@@ -986,7 +1023,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             self._create(method, layer)
             with (
                 envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
             ):
                 # The loader has to be the discarding one: with a BF16 source it
                 # would otherwise be handed gate_proj tensors that cannot fit a
@@ -1054,7 +1091,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
             self._create(method, layer)
             with (
                 envs.SGLANG_SM12X_BF16_SRC.override(tmp + "/nope"),
-                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "index.json"):
                     method.process_weights_after_loading(layer)
@@ -1070,7 +1107,7 @@ class TestMxfp5W5A8Requant(CustomTestCase):
                 json.dump(index, fh)
             with (
                 envs.SGLANG_SM12X_BF16_SRC.override(tmp),
-                envs.SGLANG_SM12X_MXFP5_LAYERS.override(""),
+                envs.SGLANG_SM12X_MXFP5_LAYERS.override("0"),
             ):
                 with self.assertRaisesRegex(RuntimeError, "experts.1.up_proj"):
                     method.process_weights_after_loading(layer)

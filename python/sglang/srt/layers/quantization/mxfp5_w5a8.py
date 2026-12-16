@@ -263,23 +263,21 @@ def _w5a8_requant_layer_id(prefix: str) -> int:
     """The target-model layer this MoE should requantize from BF16, else -1.
 
     Gating on the module prefix (not the runtime layer id) is what keeps a
-    draft model, whose single layer also carries id 0, off this arm.  An unset
-    ``SGLANG_SM12X_MXFP5_LAYERS`` turns the path off; an empty value covers every
-    MoE layer; any other value lists the ids.  Both that list and
-    ``SGLANG_SM12X_BF16_SRC`` are required -- naming layers without a weight
-    source is a configuration mistake, so it warns instead of quietly serving
-    zero weights.
+    draft model, whose single layer also carries id 0, off this arm.  An
+    unset or empty ``SGLANG_SM12X_MXFP5_LAYERS`` turns the path off, so every
+    layer keeps the checkpoint's own layout; a non-empty value lists the ids
+    to requantize.  Both that list and ``SGLANG_SM12X_BF16_SRC`` are required
+    -- naming layers without a weight source is a configuration mistake, so
+    it warns instead of quietly serving zero weights.
     """
     match = _W5A8_MOE_LAYER_RE.search(prefix)
     if match is None or _DRAFT_MOE_PREFIX_RE.search(prefix):
         return -1
     spec = envs.SGLANG_SM12X_MXFP5_LAYERS.get()
-    if spec is None:
+    if not spec or not spec.strip():
         return -1
     layer_id = int(match.group(1))
-    if spec.strip() and layer_id not in parse_layer_ids(
-        spec, "SGLANG_SM12X_MXFP5_LAYERS"
-    ):
+    if layer_id not in parse_layer_ids(spec, "SGLANG_SM12X_MXFP5_LAYERS"):
         return -1
     if not envs.SGLANG_SM12X_BF16_SRC.get():
         logger.warning_once(
@@ -307,7 +305,8 @@ def sm12x_mxfp5_method(prefix: str, host_method) -> Optional[Mxfp5W5A8MoEMethod]
     model's global ``--moe-runner-backend`` only describes the layers that do
     not take this method. ``host_method`` is the method the checkpoint asked
     for: its runner is this layer's host, and a checkpoint that already declares
-    MXFP6 for the layer conflicts with the request, like the MXFP6 env list does.
+    MXFP6 for the layer conflicts with the request, like the MXFP6 env list does
+    (an unset or empty W5A8 list asks for nothing, so it conflicts with nothing).
     """
     layer_id = _w5a8_requant_layer_id(prefix)
     if layer_id < 0:
