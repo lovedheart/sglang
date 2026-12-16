@@ -78,7 +78,25 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
         # file-backed mmap for unified-memory devices); see --ple-offload-backend.
         self.ple_offload_backend = ple_offload_backend
         self.ple_offload_dir = ple_offload_dir
-        # "float8_e4m3fn" keeps fp8 PLE tables fp8-resident; text_config-scoped.
+        # PLE table format: "float8_e4m3fn" keeps fp8 tables fp8-resident,
+        # "fp6_e2m3" packs 4 codes into 3 bytes, "fp8_e3m4" stores one 8-bit
+        # e3m4 code (4-bit mantissa) per value in an fp8 container; the two
+        # packed formats add fp32 row scales. Only these three values are
+        # meaningful, and each is compared by equality in qwen4_exp.py, so an
+        # unrecognised string (or a typo like "fp8-e3m4") would silently select
+        # the bf16 table -- and then decode e3m4 bytes as e4m3. Reject it here.
+        # text_config-scoped.
+        if ple_embedding_dtype not in (
+            None,
+            "bf16",
+            "float8_e4m3fn",
+            "fp6_e2m3",
+            "fp8_e3m4",
+        ):
+            raise ValueError(
+                f"ple_embedding_dtype={ple_embedding_dtype!r} is not one of "
+                "bf16, float8_e4m3fn, fp6_e2m3, fp8_e3m4"
+            )
         self.ple_embedding_dtype = ple_embedding_dtype
         # Draft decode steps reuse the draft-extend indexer top-k (IndexShare).
         self.index_share_for_mtp_iteration = index_share_for_mtp_iteration
