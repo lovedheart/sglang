@@ -548,6 +548,17 @@ class Envs:
     SGLANG_QWEN4_PLE_FILE_DIR = EnvStr(lambda: _default_cache_subdir("ple"))
     SGLANG_QWEN4_PLE_FILE_PREFETCH = EnvBool(True)
     SGLANG_QWEN4_PLE_FILE_SKIP_DEVICE_CHECK = EnvBool(False)
+    # Read a prefill-sized gather's rows on the host (advise, copy, one H2D)
+    # instead of letting the kernel fault them one page at a time. Needs a device
+    # that reaches pageable memory; applies to both file-backed table backends.
+    SGLANG_QWEN4_PLE_HOST_STAGE = EnvBool(True)
+    # Ceiling on the pinned staging arena, in rows. The arena only ever grows to
+    # the largest gather seen so far, and a row costs the table's packed row
+    # width plus 4 B of scale (164 B for a 160-wide fp8_e3m4 row), so a
+    # 128k-token prefill would ask for a few hundred MiB of pinned RAM. None
+    # (default) leaves the arena unbounded; a gather needing more rows than this
+    # skips staging and takes the in-kernel fault path for that one batch.
+    SGLANG_QWEN4_PLE_HOST_STAGE_MAX_ROWS = EnvInt(None)
     # Faulting rows in maps whole page-cache folios, so the mapping creeps
     # towards full residency (~45 KB/token) and eats the free memory that
     # sizes the KV pool. Cap its resident set; 0 disables the trim.

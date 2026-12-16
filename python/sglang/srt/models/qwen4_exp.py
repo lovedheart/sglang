@@ -80,6 +80,7 @@ from sglang.srt.layers.moe.utils import (
 from sglang.srt.layers.ple_host_table import (
     PLE_FILE_PREFETCH_MIN_ROWS,
     advise_rows_willneed,
+    advise_segment_rows_willneed,
     allocate_ple_host_table,
     allocate_ple_row_scale_table,
     allocate_ple_safetensors_table,
@@ -195,6 +196,41 @@ def _ple_table_is_e3m4(config: Qwen4ExpTextConfig) -> bool:
     nothing else can tell the two formats apart -- the container dtype is a
     carrier, not the format."""
     return config.ple_embedding_dtype == "fp8_e3m4"
+
+
+def _check_ple_table_backend_support(
+    config: Qwen4ExpTextConfig, offload_embedding: bool
+) -> None:
+    """The packed table formats are decoded by the offload gather and by nothing
+    else, so both of the ways that gather can be absent are load-time errors
+    rather than a table that decodes to garbage: ``ple_offload_embedding=False``
+    keeps the raw codes in a nn.Embedding, and ``hi_engram`` replaces the
+    embedding module with HiCacheVocabParallelEmbedding, which serves rows as
+    stored (uint8 rows of ple_embed_dim//4*3 elements for fp6)."""
+    hi_engram = get_memory().enable_hi_engram
+    if _ple_table_is_fp6(config):
+        if not offload_embedding:
+            raise ValueError(
+                'ple_embedding_dtype="fp6_e2m3" packs rows into uint8; it '
+                "requires ple_offload_embedding so the Triton gather unpacks them"
+            )
+        if hi_engram:
+            raise ValueError(
+                'ple_embedding_dtype="fp6_e2m3" is unpacked only by the offload '
+                "gather, which hi_engram replaces; disable one of the two"
+            )
+    if _ple_table_is_e3m4(config):
+        if not offload_embedding:
+            raise ValueError(
+                'ple_embedding_dtype="fp8_e3m4" stores e3m4 codes plus one fp32 '
+                "scale per row; it requires ple_offload_embedding so the Triton "
+                "gather decodes them"
+            )
+        if hi_engram:
+            raise ValueError(
+                'ple_embedding_dtype="fp8_e3m4" is decoded only by the offload '
+                "gather, which hi_engram replaces; disable one of the two"
+            )
 
 
 @eager_on_graph(True)
@@ -809,23 +845,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             embedding_cls = HiCacheVocabParallelEmbedding
         else:
             embedding_cls = VocabParallelEmbedding
-        if _ple_table_is_fp6(config) and not offload_embedding:
-            raise ValueError(
-                'ple_embedding_dtype="fp6_e2m3" packs rows into uint8; it '
-                "requires ple_offload_embedding so the Triton gather unpacks "
-                "them"
-            )
-        if _ple_table_is_e3m4(config) and not offload_embedding:
-            raise ValueError(
-                'ple_embedding_dtype="fp8_e3m4" stores e3m4 codes plus one fp32 '
-                "scale per row; it requires ple_offload_embedding so the Triton "
-                "gather decodes them"
-            )
-        if _ple_table_is_e3m4(config) and get_memory().enable_hi_engram:
-            raise ValueError(
-                'ple_embedding_dtype="fp8_e3m4" is decoded only by the offload '
-                "gather, which hi_engram replaces; disable one of the two"
-            )
+        _check_ple_table_backend_support(config, offload_embedding)
         # Offload only needs this embedding's metadata: build it on meta so the
         # shard is never allocated on the device.
         with torch.device("meta") if offload_embedding else nullcontext():
@@ -1347,17 +1367,22 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 )
                 + ("-fp8e3m4" if self._is_e3m4 else ""),
             )
-        # CUDA prefill gathers may stage file-backed rows on the host.
+        # CUDA prefill gathers may stage file-backed rows on the host. Either
+        # file-backed table shape works: one file, advised through its own
+        # descriptor, or the checkpoint's shard mappings, advised per segment.
         table_path = getattr(host_table, "_sglang_ple_file_path", None)
         self._stages_on_host = (
             not _is_npu
-            and table_path is not None
+            and envs.SGLANG_QWEN4_PLE_HOST_STAGE.get()
+            and (table_path is not None or self._segments is not None)
             and torch.cuda.is_available()
             and device_faults_pageable_pages(torch.cuda.current_device())
         )
-        # The host copy advises its rows' pages through this descriptor first.
+        # The host copy advises a single-file table's rows through this descriptor.
         self._table_fd = (
-            os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
+            os.open(table_path, os.O_RDONLY)
+            if self._stages_on_host and table_path is not None
+            else None
         )
         cpu_weight = nn.Parameter(host_table, requires_grad=False)
         for name, value in vars(source_weight).items():
@@ -1439,16 +1464,24 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             table, scales, ids = self.weight, self.row_scales, flat_ids
             vocab_start = self.shard_indices.org_vocab_start_index
             vocab_end = self.shard_indices.org_vocab_end_index
+            # Staging renumbers the rows, so the per-row scales have to
+            # move with them: the kernel indexes both by the staged index.
+            staged = None
             if self._gathers_on_host(flat_ids):
-                # Staging renumbers the rows, so the per-row scales have to
-                # move with them: the kernel indexes both by the staged index.
-                table, scales, ids = self._stage_rows(flat_ids, vocab_start, vocab_end)
+                staged = self._stage_rows(flat_ids, vocab_start, vocab_end)
+            rows_staged = staged is not None
+            if rows_staged:
+                table, scales, ids = staged
                 vocab_start, vocab_end = 0, table.shape[0]
             elif self._file_prefetcher is not None:
                 self._file_prefetcher.enqueue(
                     flat_ids, vocab_start=vocab_start, vocab_end=vocab_end
                 )
-            if self._segments is not None:
+            # A staged read is one contiguous buffer, so it needs the kernel's
+            # single-base addressing even when the table itself is segmented:
+            # the segment indirection maps *table* rows, which staged indices
+            # are not.
+            if self._segments is not None and not rows_staged:
                 if self._seg_tensors is None:
                     self._seg_tensors = self._segments.indirection_tensors(
                         input_ids.device
@@ -1465,7 +1498,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 else table.data_ptr()
             )
             _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                0 if self._seg_tensors is not None else weight_ptr,
+                0 if seg_count else weight_ptr,
                 scales.data_ptr() if self._has_row_scales else 0,
                 ids,
                 output,
@@ -1511,14 +1544,32 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         if rows.numel() == 0:
             # The kernel reads row 0 for an id outside the shard before zeroing it.
             rows = torch.zeros(1, dtype=torch.int64)
-        # [rows, row bytes], whatever the dtype.
+        # [rows, row bytes], whatever the dtype. A segment table has no tensor of
+        # its own to index (the mappings are read-only windows over the
+        # checkpoint's shards), so its row width comes from the segment table.
         table = self.weight.data.view(torch.uint8)
-        # The copy below runs on one thread: queue every cold row's read first.
-        advise_rows_willneed(self._table_fd, rows, table.shape[1])
-        staged = torch.empty(
-            (rows.numel(), table.shape[1]), dtype=torch.uint8, pin_memory=True
+        row_bytes = (
+            self._segments.row_bytes if self._segments is not None else table.shape[1]
         )
-        torch.index_select(table, 0, rows, out=staged)
+        max_rows = envs.SGLANG_QWEN4_PLE_HOST_STAGE_MAX_ROWS.get()
+        if max_rows is not None and rows.numel() > max_rows:
+            # The arena would have to grow past the operator's cap; reading in
+            # the kernel costs a fault per cold row but asks for no pinned RAM.
+            return None
+        staged = torch.empty(
+            (rows.numel(), row_bytes), dtype=torch.uint8, pin_memory=True
+        )
+        # The copy below runs on one thread: queue every cold row's read first.
+        if self._segments is not None:
+            advise_segment_rows_willneed(self._segments, rows)
+            self._segments.gather_rows(rows, staged)
+        else:
+            advise_rows_willneed(self._table_fd, rows, row_bytes)
+            torch.index_select(table, 0, rows, out=staged)
+        if self._file_prefetcher is not None:
+            # Read on the host means the kernel never touched these rows, and the
+            # prefetcher is where the RSS trimmer's LRU reads recency from.
+            self._file_prefetcher.note_hits(rows)
         local = torch.full(ids.shape, -1, dtype=torch.int64)
         local[in_range] = inverse
         device = flat_ids.device
@@ -3186,11 +3237,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     loaded_weight[src_start : src_start + n_rows].to(dtype=table.dtype)
                 )
 
-        # Print warning once per load_weights() call
+        # Print each warning once per load_weights() call: a checkpoint carrying
+        # one stray scale tensor per shard would otherwise log once per shard
+        # (split_ngram_parts defaults to 512).
         ple_warned_downcast = False
+        ple_warned_row_scale = False
 
         def load_qwen4_exp_ple_shard(name: str, loaded_weight: torch.Tensor) -> bool:
-            nonlocal ple_warned_downcast
+            nonlocal ple_warned_downcast, ple_warned_row_scale
             if ".ngram_embedding.shard_" not in name:
                 return False
             import re
@@ -3218,20 +3272,23 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                     # A bf16/fp8_e4m3 table has no row scales, so a stray
                     # tensor of that name is not ours to load. A row-scale
                     # checkpoint whose format flag is missing lands here too,
-                    # and dropping its scales would serve every embedding as
-                    # zero, so make the mismatch loud instead of silent.
-                    logger.warning(
-                        "%s: ignoring PLE row scale tensor (table format is %r, "
-                        "which carries no row scales). If this checkpoint stores "
-                        "fp6_e2m3 or fp8_e3m4, set text_config.ple_embedding_dtype "
-                        "or every PLE embedding will serve as zero.",
-                        name,
-                        getattr(
-                            getattr(ple_mod, "config", None),
-                            "ple_embedding_dtype",
-                            None,
-                        ),
-                    )
+                    # and dropping its scales would decode the stored codes with
+                    # the wrong format, so make the mismatch loud, not silent.
+                    if not ple_warned_row_scale:
+                        ple_warned_row_scale = True
+                        logger.warning(
+                            "%s: ignoring PLE row scale tensors (table format is "
+                            "%r, which carries no row scales). If this checkpoint "
+                            "stores fp6_e2m3 or fp8_e3m4, set "
+                            "text_config.ple_embedding_dtype; otherwise the stored "
+                            "codes are decoded with the wrong format.",
+                            name,
+                            getattr(
+                                getattr(ple_mod, "config", None),
+                                "ple_embedding_dtype",
+                                None,
+                            ),
+                        )
                     return True
                 shard_size = (
                     emb.org_vocab_size + ple_num_sync_shards - 1
@@ -3535,13 +3592,10 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         quantize_vision_mlps_if_enabled(self)
 
         for mod_prefix, ple_mod in ple_modules.items():
-            # A uint8 table only decodes with its row scales; silent zeros
-            # would serve garbage embeddings, so fail the load instead.
+            # A row-scale table only decodes with its scales; silently serving
+            # without them would give wrong embeddings, so fail the load instead.
             _ple_emb = ple_mod.ngram_embedding
-            if (
-                getattr(_ple_emb, "_is_fp6", False)
-                or getattr(_ple_emb, "_is_e3m4", False)
-            ) and (
+            if getattr(_ple_emb, "_has_row_scales", False) and (
                 f"{mod_prefix}.ngram_embedding.row_scales" not in loaded_shard_params
             ):
                 raise ValueError(
