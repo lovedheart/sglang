@@ -167,6 +167,9 @@ def _ple_table_is_fp8(
     MIXED_PRECISION entry for the ngram table (nvidia/*-Flash-Next-NVFP4)."""
     if config.ple_embedding_dtype == "float8_e4m3fn":
         return True
+    if _ple_table_is_e3m4(config):
+        # Same byte width, different codes: an e3m4 table is not an e4m3 table.
+        return False
     if quant_config is None:
         return False
     if quant_config.get_name() == "fp8":
@@ -180,6 +183,15 @@ def _ple_table_is_fp6(config: Qwen4ExpTextConfig) -> bool:
     """fp6_e2m3 PLE shards: a uint8 table of packed 6-bit codes plus fp32 row
     scales, declared only by config (no quant-config route)."""
     return config.ple_embedding_dtype == "fp6_e2m3"
+
+
+def _ple_table_is_e3m4(config: Qwen4ExpTextConfig) -> bool:
+    """fp8_e3m4 PLE shards: one 8-bit e3m4 code (4-bit mantissa) per value in a
+    float8_e4m3fn container plus fp32 row scales, declared only by config. Same
+    bytes per row as fp8_e4m3 (embedding_dim bytes, not embedding_dim//4*3), so
+    nothing else can tell the two formats apart -- the container dtype is a
+    carrier, not the format."""
+    return config.ple_embedding_dtype == "fp8_e3m4"
 
 
 @eager_on_graph(True)
@@ -753,6 +765,17 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 "requires ple_offload_embedding so the Triton gather unpacks "
                 "them"
             )
+        if _ple_table_is_e3m4(config) and not offload_embedding:
+            raise ValueError(
+                'ple_embedding_dtype="fp8_e3m4" stores e3m4 codes plus one fp32 '
+                "scale per row; it requires ple_offload_embedding so the Triton "
+                "gather decodes them"
+            )
+        if _ple_table_is_e3m4(config) and get_memory().enable_hi_engram:
+            raise ValueError(
+                'ple_embedding_dtype="fp8_e3m4" is decoded only by the offload '
+                "gather, which hi_engram replaces; disable one of the two"
+            )
         # Offload only needs this embedding's metadata: build it on meta so the
         # shard is never allocated on the device.
         with torch.device("meta") if offload_embedding else nullcontext():
@@ -769,7 +792,10 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                     torch.uint8
                     if _ple_table_is_fp6(config)
                     else torch.float8_e4m3fn
-                    if _ple_table_is_fp8(config, quant_config, ngram_prefix)
+                    if (
+                        _ple_table_is_fp8(config, quant_config, ngram_prefix)
+                        or _ple_table_is_e3m4(config)
+                    )
                     else torch.bfloat16
                 ),
                 output_dtype=torch.bfloat16,
@@ -803,6 +829,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 safetensors_key_prefix=ngram_prefix
                 if backend == "safetensors"
                 else None,
+                is_e3m4=_ple_table_is_e3m4(config),
             )
         self.ngram_embedding = ngram_embedding
 
@@ -1037,6 +1064,9 @@ def _gather_ple_embedding_from_pinned_kernel(
     seg_ends=0,
     SEG_COUNT: tl.constexpr = 0,
     SEG_BLOCK: tl.constexpr = 1,
+    # Trailing default so the plain bf16/fp8 call sites stay unchanged; the
+    # wrapper always passes it explicitly.
+    is_e3m4: tl.constexpr = False,
 ):
     row_id = tl.program_id(0)
     global_idx = tl.load(ids_ptr + row_id)
@@ -1096,6 +1126,32 @@ def _gather_ple_embedding_from_pinned_kernel(
         # One float32 scale per row (per-row 160-block quantization).
         value = value * tl.load(scale_ptr + local_idx)
         values = value
+    elif is_e3m4:
+        # fp8_e3m4 codes (s|eee|mmmm, exponent bias 3), one byte per value plus
+        # one float32 scale per row. e3m4 values are dyadic rationals, so this
+        # decode is exact in fp32. Code 127 is the format's single NaN: the
+        # builder clamps to code 126 so it never reaches the table, and this
+        # branch decodes it as 31.0 the way dec34 does (_e3m4_tables marks it
+        # NaN instead), so nothing here may depend on it.
+        weight_ptr = base.to(tl.int64).to(tl.pointer_type(tl.uint8))
+        scale_ptr = row_scale_ptr.to(tl.int64).to(tl.pointer_type(tl.float32))
+        codes = tl.load(
+            weight_ptr + row_off * embedding_dim + offsets, mask=mask, other=0
+        ).to(tl.int32)
+        exponent = (codes >> 4) & 7
+        mantissa = codes & 15
+        magnitude = tl.exp2((exponent - 3).to(tl.float32)) * (
+            1.0 + mantissa.to(tl.float32) / 16.0
+        )
+        # Exponent 0 is subnormal: no implicit leading 1, and the subnormal
+        # step is 2**(1-bias)/16 = 2**-6 (matching dec34 in sm120_fp8_e3m4
+        # and _e3m4_tables), so the largest subnormal 15*2**-6 = 0.234375
+        # stays contiguous with the smallest normal 2**-2 = 0.25.
+        magnitude = tl.where(
+            exponent == 0, mantissa.to(tl.float32) * (2.0**-6), magnitude
+        )
+        value = tl.where(codes >= 128, -magnitude, magnitude)
+        values = value * tl.load(scale_ptr + local_idx)
     else:
         if is_fp8:
             weight_ptr = base.to(tl.int64).to(tl.pointer_type(tl.float8e4nv))
@@ -1116,9 +1172,11 @@ def _gather_ple_embedding_from_pinned_kernel(
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """Host PLE table (pinned or mmap), gathered directly through UVA on NPU.
 
-    The table stays in its checkpoint storage dtype (fp8 with a per-tensor
-    weight_scale for fp8 checkpoints, packed fp6 e2m3 with fp32 row scales in
-    a uint8 container, bf16 otherwise); gathers emit bf16.
+    The table stays in its checkpoint storage dtype (fp8_e4m3 with a per-tensor
+    weight_scale for fp8 checkpoints, packed fp6 e2m3 with fp32 row scales in a
+    uint8 container, e3m4 codes in a float8_e4m3fn container with fp32 row
+    scales, bf16 otherwise); gathers emit bf16. ``_has_row_scales`` is the one
+    predicate for the two row-scale formats.
 
     The source weight may be on the meta device; only its metadata is used.
     """
@@ -1150,6 +1208,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         table_dir: Optional[str] = None,
         safetensors_shard_size: Optional[int] = None,
         safetensors_key_prefix: Optional[str] = None,
+        is_e3m4: bool = False,
     ) -> None:
         nn.Module.__init__(self)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
@@ -1168,6 +1227,12 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # A uint8 container is the packed fp6 e2m3 table: rows hold
         # embedding_dim//4*3 bytes (4 codes per 3 bytes) and one float32 scale
         # covers each whole row of embedding_dim values.
+        self._is_e3m4 = bool(is_e3m4)
+        if self._is_e3m4 and embedding.weight.dtype != torch.float8_e4m3fn:
+            raise TypeError(
+                'ple_embedding_dtype="fp8_e3m4" stores its codes in a '
+                f"float8_e4m3fn container, got {embedding.weight.dtype}"
+            )
         self._is_fp6 = embedding.weight.dtype == torch.uint8
         if self._is_fp6 and embedding.embedding_dim % 32:
             raise ValueError(
@@ -1175,6 +1240,10 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 "scale per row: embedding_dim "
                 f"{embedding.embedding_dim} must be a multiple of 32"
             )
+        # Every row-scale format (fp6_e2m3, fp8_e3m4) allocates, stages, gathers
+        # and validates its scales the same way; keep that one condition so a
+        # future format cannot be wired into only some of those sites.
+        self._has_row_scales = self._is_fp6 or self._is_e3m4
         if embedding.num_added_embeddings:
             raise NotImplementedError(
                 "PLE embedding offload does not support added vocabulary rows"
@@ -1219,10 +1288,14 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 backend=backend,
                 table_dir=table_dir,
                 # Each TP rank holds a different vocabulary shard of the same shape.
+                # The fp8_e3m4 container is dtype-identical to a real fp8_e4m3
+                # table, so only the tag keeps the two file-backed tables from
+                # reusing each other's bytes.
                 tag=(
                     f"rows{self.shard_indices.org_vocab_start_index}"
                     f"-{self.shard_indices.org_vocab_end_index}"
-                ),
+                )
+                + ("-fp8e3m4" if self._is_e3m4 else ""),
             )
         # CUDA prefill gathers may stage file-backed rows on the host.
         table_path = getattr(host_table, "_sglang_ple_file_path", None)
@@ -1270,7 +1343,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         # scales.
         _scales = (
             allocate_ple_row_scale_table(self.num_embeddings_per_partition)
-            if self._is_fp6
+            if self._has_row_scales
             else None
         )
         self.register_buffer("row_scales", _scales, persistent=True)
@@ -1343,14 +1416,15 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             )
             _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
                 0 if self._seg_tensors is not None else weight_ptr,
-                scales.data_ptr() if self._is_fp6 else 0,
+                scales.data_ptr() if self._has_row_scales else 0,
                 ids,
                 output,
                 embedding_dim=self.embedding_dim,
                 tp_vocab_start=vocab_start,
                 tp_vocab_end=vocab_end,
-                is_fp8=self.weight.dtype == torch.float8_e4m3fn,
+                is_fp8=self.weight.dtype == torch.float8_e4m3fn and not self._is_e3m4,
                 is_fp6=self._is_fp6,
+                is_e3m4=self._is_e3m4,
                 BLOCK_D=self._block_d,
                 seg_bases=seg_bases,
                 seg_starts=seg_starts,
@@ -1400,7 +1474,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         device = flat_ids.device
         staged = staged.to(device, non_blocking=True).view(self.weight.dtype)
         scales = None
-        if self._is_fp6:
+        if self._has_row_scales:
             # One fp32 per staged row, in ``rows`` order, so the kernel's
             # staged index addresses weight and scale with the same number.
             scales_host = self.row_scales.data[rows].contiguous().pin_memory()
@@ -3069,16 +3143,33 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 return False
             emb = ple_mod.ngram_embedding
             if match.group(2) == "scale":
-                # fp6 packed rows carry one fp32 scale per row; the offload
+                # Row-scale formats (fp6_e2m3, fp8_e3m4) carry one fp32 scale
+                # per row; the offload
                 # table indexes them by local row, so route through the
                 # row-copy mapping like the codes.
                 if not isinstance(emb, Qwen4ExpPinnedHostEmbedding):
                     raise ValueError(
-                        f"{name}: fp6 PLE row scales need an offloaded table "
+                        f"{name}: PLE row scales need an offloaded table "
                         "(ple_offload_embedding)"
                     )
-                if emb.weight.dtype != torch.uint8:
-                    # A bf16/fp8 checkpoint with a stray scale tensor: skip it.
+                if not emb._has_row_scales:
+                    # A bf16/fp8_e4m3 table has no row scales, so a stray
+                    # tensor of that name is not ours to load. A row-scale
+                    # checkpoint whose format flag is missing lands here too,
+                    # and dropping its scales would serve every embedding as
+                    # zero, so make the mismatch loud instead of silent.
+                    logger.warning(
+                        "%s: ignoring PLE row scale tensor (table format is %r, "
+                        "which carries no row scales). If this checkpoint stores "
+                        "fp6_e2m3 or fp8_e3m4, set text_config.ple_embedding_dtype "
+                        "or every PLE embedding will serve as zero.",
+                        name,
+                        getattr(
+                            getattr(ple_mod, "config", None),
+                            "ple_embedding_dtype",
+                            None,
+                        ),
+                    )
                     return True
                 shard_size = (
                     emb.org_vocab_size + ple_num_sync_shards - 1
@@ -3121,6 +3212,14 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
                 # entry or it pins the old bf16 storage until load end.
                 params_dict.pop(f"{mod_prefix}.ngram_embedding.weight", None)
                 torch.cuda.empty_cache()
+            if (
+                getattr(emb, "_is_e3m4", False)
+                and loaded_weight.dtype != torch.float8_e4m3fn
+            ):
+                raise ValueError(
+                    f"{name}: ple_embedding_dtype='fp8_e3m4' stores e3m4 codes "
+                    f"in a float8_e4m3fn container, got {loaded_weight.dtype}"
+                )
             if emb.weight.dtype == torch.uint8 and loaded_weight.dtype != torch.uint8:
                 raise ValueError(
                     f"{name}: ple_embedding_dtype='fp6_e2m3' expects packed "
@@ -3376,12 +3475,17 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         for mod_prefix, ple_mod in ple_modules.items():
             # A uint8 table only decodes with its row scales; silent zeros
             # would serve garbage embeddings, so fail the load instead.
-            if getattr(ple_mod.ngram_embedding, "_is_fp6", False) and (
+            _ple_emb = ple_mod.ngram_embedding
+            if (
+                getattr(_ple_emb, "_is_fp6", False)
+                or getattr(_ple_emb, "_is_e3m4", False)
+            ) and (
                 f"{mod_prefix}.ngram_embedding.row_scales" not in loaded_shard_params
             ):
                 raise ValueError(
-                    f"{mod_prefix}.ngram_embedding: packed fp6 shards carry "
-                    "shard_N.scale row scales, but none were loaded"
+                    f"{mod_prefix}.ngram_embedding: per-row-scale table formats "
+                    "(fp6_e2m3, fp8_e3m4) carry shard_N.scale row scales, but "
+                    "none were loaded"
                 )
 
         if skipped_visual_count > 0:
