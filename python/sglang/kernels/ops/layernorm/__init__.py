@@ -32,6 +32,7 @@ for _fn in ("rmsnorm", "fused_add_rmsnorm", "rmsnorm_quant", "fused_add_rmsnorm_
     register_op(f"layernorm.{_fn}", KernelBackend.JIT, spec.CUDA_ONLY, module="norm")
 del _fn
 
+<<<<<<< ours
 register_op("layernorm.grouped_gemma_rmsnorm", KernelBackend.JIT, spec.CUDA_ONLY)
 register_op("layernorm.rmsnorm_fanout", KernelBackend.CUTE_DSL, spec.CUDA_SM10X)
 register_op(
