@@ -2929,10 +2929,13 @@ def _make_chunk_prefill_backend(prefix_lens, extend_lens, req_pool_indices, seed
         def get_value_buffer(self, layer_id):
             return v_buffer
 
-        # Upstream moved buffer reads onto the typed layer router.
+        # Upstream moved buffer reads onto the typed layer router; #55684's
+        # _fp4_kv also reads the view's quant_method, so expose a non-FP4 view.
         layer_router = SimpleNamespace(
             read=lambda layer_id: SimpleNamespace(
-                key=lambda: k_buffer, value=lambda: v_buffer
+                key=lambda: k_buffer,
+                value=lambda: v_buffer,
+                view=SimpleNamespace(quant_method=None),
             )
         )
 
