@@ -17,13 +17,11 @@ register_op("quantization.groupwise_int8_dequant", KernelBackend.TRITON, spec.CU
 # Bit-exact fused replacement for the mamba checkpoint pool's eager
 # quantize/dequantize (amax over the V dim of slot-indexed state rows).
 for _name in ("int8_mamba_ckpt_quant", "int8_mamba_ckpt_dequant"):
-    register_kernel(
-        KernelSpec(
-            op=f"quantization.{_name}",
-            backend=KernelBackend.TRITON,
-            target=f"sglang.kernels.ops.quantization.int8_mamba_ckpt_quant_triton:{_name}",
-            capabilities=CUDA_ONLY,
-        )
+    register_op(
+        f"quantization.{_name}",
+        KernelBackend.TRITON,
+        spec.CUDA_ONLY,
+        target=f"sglang.kernels.ops.quantization.int8_mamba_ckpt_quant_triton:{_name}",
     )
 del _name
 
