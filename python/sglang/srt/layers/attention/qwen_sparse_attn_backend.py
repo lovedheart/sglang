@@ -2627,69 +2627,21 @@ class QwenSparseAttnBackend(AttentionBackend):
                 max_k=max(sequence_lens, default=1),
                 output_dtype=None if k_buffer.dtype == torch.float8_e4m3fn else q.dtype,
             )
-        if fp4_kv is None:
-            k_cache = pool.layer_router.read(layer.layer_id).key()
-            v_cache = pool.layer_router.read(layer.layer_id).value()
-            kv_scales = (None, None)
-        else:
-            k_cache, v_cache, kv_scales = fp4_kv
-        packed_k, packed_v = pack_qsa_prefill_kv(
-            k=k_cache,
-            v=v_cache,
-            req_to_token=req_to_token,
-            req_indices=req_indices,
-            cu_k=cu_seqlens_k,
-            total_k=sum(sequence_lens),
-            max_k=max_seqlen,
-            output_dtype=q.dtype,
-            k_scales=kv_scales[0],
-            v_scales=kv_scales[1],
-        )
-        q_contig = q.contiguous()
-        output = None
-        if is_fresh_unpadded:
-            from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
-                can_use_sparse_gqa_prefill_sm120,
-                sparse_gqa_prefill_sm120,
-            )
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
-            if (
-                not is_batch_invariant_mode_enabled()
-                and can_use_sparse_gqa_prefill_sm120(
-                    q_contig,
-                    packed_k,
-                    packed_v,
-                    max_seqlen,
-                    topk_indices,
-                    cu_seqlens_q,
-                )
-            ):
-                output = sparse_gqa_prefill_sm120(
-                    q_contig,
-                    packed_k,
-                    packed_v,
-                    max_seqlen,
-                    topk_indices,
-                    cu_seqlens_q,
-                    layer.scaling,
-                )
         # fp8 KV buffers carry implicit scale 1.0, so the kernel can widen
         # the gathered rows itself (it casts both K/V tiles to the query
         # dtype before tl.dot); passing fp8 straight through skips a
         # full-context bf16 materialization per layer bit-identically.
-        if output is None:
-            output = sparse_gqa_fwd_interface_triton_ck(
-                q.contiguous(),
-                self._widen_kv_for_kernel(packed_k, q.dtype),
-                self._widen_kv_for_kernel(packed_v, q.dtype),
-                topk_indices,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                sequence_lens_tensor,
-                layer.scaling,
-                max_q=max(extend_lens, default=1),
-            )
+        output = sparse_gqa_fwd_interface_triton_ck(
+            q.contiguous(),
+            self._widen_kv_for_kernel(packed_k, q.dtype),
+            self._widen_kv_for_kernel(packed_v, q.dtype),
+            topk_indices,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            sequence_lens_tensor,
+            layer.scaling,
+            max_q=max(extend_lens, default=1),
+        )
         return self._pad_extend_output(output, num_output_rows)
 
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):
