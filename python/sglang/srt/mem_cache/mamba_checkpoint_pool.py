@@ -275,13 +275,17 @@ class MambaCheckpointPool:
         conv_dtype: torch.dtype,
         device: str,
         temporal_dtype: Optional[torch.dtype] = None,
-        slot_backing: Optional[SlotStateVmmOwner] = None,
         side_states: Optional[List[tuple]] = None,
         host_slots: int = 0,
     ):
         self.num_slots = num_slots
         self.host_slots = host_slots
         self.device = device
+        # The tiered store allocates eagerly at its reserved row count (the
+        # host tier and staging ring are sized at boot); post-capture backing
+        # through a SlotStateVmmOwner is not integrated with it yet, so
+        # finalize_slots stays inert for this pool.
+        self._slot_backing = None
         # A small ring of private staging rows for RAM stores (used only with
         # a host tier): counted in neither tier's free list, so a logical id
         # never maps to them. A single row serialized every spill (the next
@@ -1067,7 +1071,6 @@ def maybe_init_int8_mamba_checkpoint_pool(
     cache_params,
     mamba_layer_ids: List[int],
     device: str,
-    slot_backing: Optional[SlotStateVmmOwner] = None,
     side_states: Optional[List[Optional[tuple]]] = None,
 ) -> Optional[MambaCheckpointPool]:
     """Build the optional int8 ``MambaCheckpointPool`` when
@@ -1138,7 +1141,7 @@ def maybe_init_int8_mamba_checkpoint_pool(
             else ""
         )
     )
-    if slot_backing is None and free_bytes is not None and est["total"] >= free_bytes:
+    if free_bytes is not None and est["total"] >= free_bytes:
         raise RuntimeError(
             f"int8 mamba checkpoint pool needs ~{est['total'] / GB:.2f}GB but only "
             f"{free_bytes / GB:.2f}GB HBM is free. Lower --int8-mamba-ckpt-size "
