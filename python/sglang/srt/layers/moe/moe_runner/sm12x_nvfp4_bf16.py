@@ -10,8 +10,9 @@ kernel-compile set); token counts above
 ``SGLANG_SM12X_W4A16_MOE_MAX_TOKENS`` run unpadded at their exact size.
 
 With ``SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS`` set, batches at or above that
-token count instead run flashinfer's ``moe_nvfp4_w4a4`` sibling kernel on the
-same weights (NVFP4-quantized activations, faster for prefill).
+token count instead run the vendored v3.2 W4A4 sibling kernel
+(sm12x_nvfp4_w4a4v3_moe) on the same weights (NVFP4-quantized activations,
+faster for prefill, deterministic integer-grid combine).
 """
 
 from __future__ import annotations
@@ -61,8 +62,8 @@ class Sm12xNvfp4W4A16MoeQuantInfo(MoeQuantInfo):
     w2: torch.Tensor  # uint8 [E, H, I/2]
     w2_sf: torch.Tensor  # e4m3/uint8 [E, pad128(H), pad4(I/16)]
     w2_gs: torch.Tensor  # fp32 [E]
-    # Optional W4A4 prefill arm (vendored sm12x_nvfp4_w4a4_moe, sibling of the
-    # vendored W4A16 kernel reading the same canonical weights). When set,
+    # Optional W4A4 prefill arm (vendored sm12x_nvfp4_w4a4v3_moe, sibling of
+    # the vendored W4A16 kernel reading the same canonical weights). When set,
     # batches with at least SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS tokens
     # quantize activations to NVFP4 using these quantization multipliers
     # (1 / input_scale); see _prepare_sm12x_w4a16_weights for their derivation.
@@ -118,6 +119,16 @@ def _w4a4_upper_tokens(bucket: int) -> int | None:
     return max(t, 1 << (bucket - 1).bit_length())
 
 
+def _w4a4_kernels():
+    """The production W4A4 module: the v3.2 integer-grid atomic-combine
+    kernel (sm12x_nvfp4_w4a4v3_moe).  The vendored v2 original
+    (sm12x_nvfp4_w4a4_moe) stays in-tree as the reference the v3.2 tests
+    compare against, but no serving path uses it."""
+    from sglang.kernels.ops.moe import sm12x_nvfp4_w4a4v3_moe as kmod
+
+    return kmod
+
+
 def _w4a4_workspace(
     bucket: int,
     h: int,
@@ -128,17 +139,12 @@ def _w4a4_workspace(
     device: torch.device,
 ) -> list[torch.Tensor]:
     """Per-bucket W4A4 workspace views carved from the shared arena."""
-    from sglang.kernels.ops.moe.sm12x_nvfp4_w4a4_moe import (
-        allocate_workspace,
-    )
+    kmod = _w4a4_kernels()
+    allocate_workspace = kmod.allocate_workspace
 
     shapes = None
     try:
-        from sglang.kernels.ops.moe.sm12x_nvfp4_w4a4_moe import (
-            _entry,
-        )
-
-        _, shapes, _ = _entry(bucket, h, i, n13, e, topk, torch.device(device))
+        _, shapes, _ = kmod._entry(bucket, h, i, n13, e, topk, torch.device(device))
     except (ImportError, AttributeError, TypeError, RuntimeError) as exc:
         logger.debug("W4A4 arena disabled (%s); per-bucket workspace", exc)
     if shapes is not None:
@@ -148,7 +154,7 @@ def _w4a4_workspace(
             upper = _w4a4_upper_tokens(bucket)
             if upper is not None and upper >= bucket:
                 cap = _ws_bytes(
-                    _entry(upper, h, i, n13, e, topk, torch.device(device))[1]
+                    kmod._entry(upper, h, i, n13, e, topk, torch.device(device))[1]
                 )
                 if cap >= need:
                     arena = [
@@ -476,9 +482,8 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
     # id contribute exact zero, so padding rows come out zero.
     out = torch.empty((bucket, h), dtype=torch.bfloat16, device=hidden.device)
     if use_w4a4:
-        from sglang.kernels.ops.moe.sm12x_nvfp4_w4a4_moe import (
-            run_moe_w4a4,
-        )
+        kmod = _w4a4_kernels()
+        run_moe_w4a4 = kmod.run_moe_w4a4
 
         workspace = _workspace(bucket, h, i, n13, e, topk, hidden.device, w4a4=True)
         run_moe_w4a4(
