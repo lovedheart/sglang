@@ -43,7 +43,6 @@ from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 from sglang.srt.layers.rotary_embedding.utils import apply_rotary_emb
 from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.utils import is_cuda, is_npu
-from sglang.srt.utils.device import is_gfx95_supported
 
 _is_npu = is_npu()
 _is_cuda = is_cuda()
