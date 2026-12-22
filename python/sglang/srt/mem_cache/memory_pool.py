@@ -1883,7 +1883,6 @@ class HybridReqToTokenPool(ReqToTokenPool):
             cache_params=cache_params,
             mamba_layer_ids=mamba_layer_ids,
             device=device,
-            slot_backing=self.mamba_backing,
             # PLE side rows ride along the int8 checkpoint (verbatim, no
             # requantization); the donated active slot is freed as before.
             side_states=[
