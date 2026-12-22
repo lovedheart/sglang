@@ -83,3 +83,11 @@
 --weight-cache-socket
 --weight-cache-timeout
 --weight-cache-transport
+
+# Fork-local flags (QSA/SM120/FP8-LM-head work; no upstream doc rows).
+--enable-fp8-hc-mix
+--enable-fp8-shared-expert
+--enable-fp8-shared-expert-mtp
+--enable-mm-dtype
+--enable-nvfp4-draft-lm-head
+--lm-head-dtype
