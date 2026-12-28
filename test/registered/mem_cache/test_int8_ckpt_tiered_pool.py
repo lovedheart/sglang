@@ -380,6 +380,11 @@ class TestCommitInt8TierRouting(unittest.TestCase):
 
         comp = MambaComponent.__new__(MambaComponent)
         comp._ram_ckpts_issued = 0
+        comp.cache = SimpleNamespace(
+            enable_mamba_extra_buffer=False,
+            evict=lambda params: None,
+            evict_host=lambda num, component: None,
+        )
         take = take if take is not None else pool.alloc
         storage = NS(
             checkpoint_pool=lambda _sub: pool,
@@ -394,6 +399,15 @@ class TestCommitInt8TierRouting(unittest.TestCase):
     def _pool(self):
         return MambaCheckpointPool(device="cpu", **_pool_kwargs(host_slots=4))
 
+    @staticmethod
+    def _req():
+        # The upstream-signature commit path only reads the request's active
+        # slot (extra_buffer is off, so no replacement is allocated).
+        return SimpleNamespace(
+            kv=SimpleNamespace(mamba_pool_idx=torch.tensor([0])),
+            last_node=None,
+        )
+
     def test_free_device_row_routes_device_without_id_read(self):
         pool = self._pool()
         spy = []
@@ -402,7 +416,7 @@ class TestCommitInt8TierRouting(unittest.TestCase):
         with mock.patch.object(
             torch.Tensor, "item", side_effect=AssertionError("synced to host")
         ):
-            comp._commit_int8_checkpoint(torch.tensor([1]), ip)
+            comp._commit_int8_checkpoint(self._req(), ip, 1)
         self.assertIsNone(spy[0]["ckpt_id"])
         self.assertTrue(spy[0]["assume_device"])
         self.assertIsNotNone(ip.mamba_value)
@@ -415,7 +429,7 @@ class TestCommitInt8TierRouting(unittest.TestCase):
         spy = []
         comp = self._component(pool, spy)
         ip = SimpleNamespace(mamba_value=None, mamba_host_value=None)
-        comp._commit_int8_checkpoint(torch.tensor([1]), ip)
+        comp._commit_int8_checkpoint(self._req(), ip, 1)
         self.assertTrue(pool.is_host_slot(spy[0]["ckpt_id"]))
         self.assertFalse(spy[0]["assume_device"])
         self.assertIsNone(ip.mamba_value)
@@ -433,7 +447,7 @@ class TestCommitInt8TierRouting(unittest.TestCase):
         comp = self._component(pool, spy, take=lambda _n: device_slot)
         comp._alloc_int8_ckpt_slot = lambda: device_slot
         ip = SimpleNamespace(mamba_value=None, mamba_host_value=None)
-        comp._commit_int8_checkpoint(torch.tensor([1]), ip)
+        comp._commit_int8_checkpoint(self._req(), ip, 1)
         self.assertEqual(spy[0]["ckpt_id"], int(device_slot[0]))
         self.assertTrue(spy[0]["assume_device"])
         self.assertIs(ip.mamba_value, device_slot)
