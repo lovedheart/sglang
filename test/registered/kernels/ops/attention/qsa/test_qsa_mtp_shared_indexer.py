@@ -245,7 +245,9 @@ def test_index_share_flag_reads_override_and_checkpoint_locations():
     hf_text_config silently disabled the feature for override-launched
     servers (caught as a boot with no 'index sharing enabled' log and
     OFF-band accept)."""
-    from sglang.srt.speculative.eagle_worker_v2 import _qsa_index_share_requested
+    from sglang.srt.speculative.eagle_worker_common import (
+        qsa_index_share_requested as _qsa_index_share_requested,
+    )
 
     override_style = SimpleNamespace(
         index_share_for_mtp_iteration=True, text_config=SimpleNamespace()

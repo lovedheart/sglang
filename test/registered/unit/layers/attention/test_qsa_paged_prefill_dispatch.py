@@ -106,6 +106,7 @@ def _make_backend_and_batch(
         extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32),
         extend_seq_lens_cpu=list(extend_lens),
         seq_lens_cpu=seq_lens,
+        seq_lens=torch.tensor(seq_lens, dtype=torch.int64),
         req_pool_indices=torch.tensor(req_indices, dtype=torch.int32),
     )
     return SimpleNamespace(

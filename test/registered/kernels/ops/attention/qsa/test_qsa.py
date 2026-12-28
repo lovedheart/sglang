@@ -2701,6 +2701,7 @@ def test_qsa_extend_reads_cached_prefix_in_place(
         forward_mode=ForwardMode.EXTEND,
         token_to_kv_pool=case.backend.token_to_kv_pool,
         seq_lens_cpu=case.seq_lens,
+        seq_lens=torch.tensor(case.seq_lens, dtype=torch.int64, device="cuda"),
         extend_seq_lens=torch.tensor(extend_lens, dtype=torch.int32, device="cuda"),
         extend_seq_lens_cpu=extend_lens,
         req_pool_indices=torch.tensor(
