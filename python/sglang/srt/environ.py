@@ -3241,7 +3241,7 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
         "SGLANG_OPT_DSV41_SAMPLING_ACCEPT_GRAPH",
     )
 } | {
-**dict.fromkeys(
+    **dict.fromkeys(
         (
             "MUSE_FUSE_FFN_BOUNDARY",
             "MUSE_FUSE_QK_NORM",
@@ -3411,7 +3411,6 @@ _DEPRECATED_ENVS: Dict[str, _DeprecatedEnv] = {
     "SGLANG_ROCM_K3_FUSE_KDA_INPROJ": _DeprecatedEnv(
         note="Set SGLANG_ROCM_K3_FUSE_KDA_INPROJ_MAX_TOKENS=0 for split projections."
     ),
-
     "SGLANG_GRPC_WORKER_THREADS": _DeprecatedEnv(
         note="The Python gRPC bridge was removed; the Rust server sizes its own "
         "thread pools."

@@ -387,6 +387,8 @@ class TestGdnTiledCommitDispatch(CustomTestCase):
                         tiled,
                         (checked, ring_len, fusion),
                     )
+
+
 class TestReplaySSMFoldPleCommit(CustomTestCase):
     """The ReplaySSM fold-every-commit path replaces the recurrent commit, so it
     must scatter the PLE side states (ngram context + short-conv state) itself --

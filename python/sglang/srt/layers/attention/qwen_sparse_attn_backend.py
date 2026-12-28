@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 import msgspec
 import torch
 import torch.nn.functional as F
-
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.kv_shard_hooks import (
     get_kv_shard_pool,
@@ -47,7 +47,6 @@ from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
     qwen_sparse_fa3_page_table_triton,
-    qwen_sparse_fp4_kv_gather_paged_triton,
     qwen_sparse_kv_extraction_compact_triton,
     qwen_sparse_kv_extraction_gathered_rows_triton,
     qwen_sparse_kv_gather_dequant_fp4_triton,
@@ -70,7 +69,6 @@ from sglang.srt.layers.cp.utils import (
 from sglang.srt.layers.quantization.fp4_kv_cache_quant_method import (
     FP4E4M3Block16KVCacheMethod,
 )
-from sglang.srt.layers.quantization.unquant import sm120_qwen_request_rows
 from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPool
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
@@ -196,7 +194,6 @@ def _resolve_fa3_sparse_decode():
     try:
         # sgl-fa3 ships x86_64 wheels only; an SM90 aarch64 host keeps the fallback.
         import sgl_fa3  # noqa: F401
-
         from sglang.kernels.ops.attention.flash_attention_v3 import (
             flash_attn_with_kvcache,
         )

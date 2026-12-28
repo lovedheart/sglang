@@ -80,9 +80,10 @@ def _sorted_routing(topk_ids: torch.Tensor, num_experts: int):
     tiles = (counts + _BM - 1) // _BM
     cum_tiles = torch.cumsum(tiles, 0)
     moff = cum_tiles * _BM - tiles * _BM  # sorted-row base per expert
-    runpos = torch.arange(slots, device=flat.device, dtype=torch.int32) - (
-        torch.cumsum(counts, 0) - counts
-    )[es]
+    runpos = (
+        torch.arange(slots, device=flat.device, dtype=torch.int32)
+        - (torch.cumsum(counts, 0) - counts)[es]
+    )
     row_sorted = moff[es] + runpos
     # Worst-case tile budget: every active expert wastes < 1 tile of padding.
     tiles_cap = min(num_experts, slots) + (slots + _BM - 1) // _BM
@@ -94,7 +95,10 @@ def _sorted_routing(topk_ids: torch.Tensor, num_experts: int):
     t_start = t_idx - (cum_tiles - tiles)[e_tile]
     map_u32 = torch.where(
         live,
-        ((e_tile.to(torch.int64) << 16) | (moff[e_tile] + t_idx * _BM - t_start * _BM).to(torch.int64)).to(torch.int32),
+        (
+            (e_tile.to(torch.int64) << 16)
+            | (moff[e_tile] + t_idx * _BM - t_start * _BM).to(torch.int64)
+        ).to(torch.int32),
         torch.tensor(-1, dtype=torch.int32, device=flat.device),
     ).view(torch.uint32)
     return order, row_sorted, map_u32, tiles_cap, tiles_cap * _BM
@@ -102,10 +106,10 @@ def _sorted_routing(topk_ids: torch.Tensor, num_experts: int):
 
 @register_fused_func("none", "sm12x_mxfp5")
 def fused_experts_none_to_sm12x_w5a8(
-    dispatch_output: "StandardDispatchOutput",
+    dispatch_output: StandardDispatchOutput,
     quant_info: Sm12xW5A8MoeQuantInfo,
     runner_config: MoeRunnerConfig,
-) -> "StandardCombineInput":
+) -> StandardCombineInput:
     from sglang.kernels.ops.moe.sm12x_w5a8_moe import w5a8_moe_grouped
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
 
@@ -129,7 +133,9 @@ def fused_experts_none_to_sm12x_w5a8(
 
     hidden = dispatch_output.hidden_states
     if hidden.dtype != torch.bfloat16:
-        raise NotImplementedError(f"sm12x_mxfp5 requires BF16 activations, got {hidden.dtype}.")
+        raise NotImplementedError(
+            f"sm12x_mxfp5 requires BF16 activations, got {hidden.dtype}."
+        )
     topk_output = dispatch_output.topk_output
     topk_ids, topk_weights = topk_output.topk_ids, topk_output.topk_weights
     if cfg.routed_scaling_factor is not None:
@@ -160,15 +166,27 @@ def fused_experts_none_to_sm12x_w5a8(
 
     c1 = torch.zeros(tpad, n13, dtype=torch.bfloat16, device=dev)
     # KS=1: the kernel never touches WSP/CNT then (ops contract).
-    w5a8_moe_grouped(a_buf, quant_info.w13, c1, as_buf, quant_info.w13_e8,
-                     map_u32, n13, h, None, None, 1)
+    w5a8_moe_grouped(
+        a_buf,
+        quant_info.w13,
+        c1,
+        as_buf,
+        quant_info.w13_e8,
+        map_u32,
+        n13,
+        h,
+        None,
+        None,
+        1,
+    )
 
     inter = torch.nn.functional.silu(c1[:, :i].float()) * c1[:, i:].float()
     a2_u8, a2_s = _quant_e4m3_rows(inter)
 
     c2 = torch.zeros(tpad, h, dtype=torch.bfloat16, device=dev)
-    w5a8_moe_grouped(a2_u8, quant_info.w2, c2, a2_s, quant_info.w2_e8,
-                     map_u32, h, i, None, None, 1)
+    w5a8_moe_grouped(
+        a2_u8, quant_info.w2, c2, a2_s, quant_info.w2_e8, map_u32, h, i, None, None, 1
+    )
 
     out = torch.zeros(t, h, dtype=torch.float32, device=dev)
     contrib = c2[row_sorted].float() * topk_weights.reshape(-1, 1)[order]

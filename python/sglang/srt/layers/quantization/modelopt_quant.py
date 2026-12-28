@@ -3615,9 +3615,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
-        w13_interleaved = (
-            not self._takes_sm12x_mxfp6()
-            and getattr(layer, "inference_moe_w13_interleaved", False)
+        w13_interleaved = not self._takes_sm12x_mxfp6() and getattr(
+            layer, "inference_moe_w13_interleaved", False
         )
         if w13_interleaved and not getattr(layer, "_w13_deinterleaved", False):
             up_first = self.use_flashinfer_trtllm_weight_layout

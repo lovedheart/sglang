@@ -774,9 +774,7 @@ class QSAIndexer(MultiPlatformOp):
             # env kill-switch is off the fold is off and behavior matches
             # SORT_TOPK=0 exactly.
             fold_sort = envs.SGLANG_QSA_SORT_TOPK.get()
-            topk_indices = topk_unfused_v2(
-                logits, compressed_lengths, self.block_topk
-            )
+            topk_indices = topk_unfused_v2(logits, compressed_lengths, self.block_topk)
             block_indices = (
                 topk_indices if fold_sort else _sort_qsa_topk_indices(topk_indices)
             )
