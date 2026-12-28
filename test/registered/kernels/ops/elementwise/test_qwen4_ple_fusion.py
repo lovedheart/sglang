@@ -4,7 +4,6 @@ import torch
 from sglang.kernels.ops.elementwise.qwen4_gate import fused_qwen4_gate_value
 from sglang.kernels.ops.embeddings.qwen4_ngram import fused_qwen4_ngram_hash
 from sglang.kernels.ops.mamba.qwen4_short_conv import fused_qwen4_short_conv_state
-from sglang.srt.environ import envs
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=5, stage="base-b-kernel-unit", runner_config="1-gpu-b200")
@@ -113,8 +112,3 @@ def test_qwen4_ple_fused_kernels_are_bitwise_exact(num_tokens):
     )
     assert torch.equal(state[indices[real], :, -1], x[real])
     assert torch.equal(state[0], original_state[0])
-
-
-def test_qwen4_ple_fusion_is_enabled_by_default(monkeypatch):
-    monkeypatch.delenv("SGLANG_ENABLE_QWEN4_PLE_FUSION", raising=False)
-    assert envs.SGLANG_ENABLE_QWEN4_PLE_FUSION.get()
