@@ -16,6 +16,7 @@ import triton
 import triton.language as tl
 from safetensors import safe_open
 from safetensors.torch import load_file
+from torch import nn
 from transformers.utils import cached_file
 
 from sglang.kernels.ops.elementwise.elementwise import fused_sigmoid_mul
