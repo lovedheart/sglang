@@ -313,7 +313,6 @@ def _resolve_flash_attn_varlen_func():
     return _resolve_default_flash_attn_varlen_func()
 
 
-<<<<<<< HEAD
 # FA4 CuTe's FlashAttentionForwardSm80 tiles for head_dim=256 require 128 KiB
 # of shared memory, which exceeds the ~99 KiB opt-in limit on SM86/SM89 GPUs
 # (e.g. L20, L40S, RTX 4090, A10/A40). Route them to QSA's Triton kernel when
@@ -351,8 +350,6 @@ def _use_triton_packed_decode(device: torch.device) -> bool:
     return not _has_external_flash_attn()
 
 
-||||||| parent of 082a7328a (fix(qsa): keep packed-NVFP4 and offloaded KV on the gather prefill path)
-=======
 # The dtypes whose pool a sparse kernel can address by logical token position.
 # A packed NVFP4 plane holds two FP4 values per byte next to a scale plane, so
 # there is no element per position to index; those configs gather and dequantize.
@@ -365,7 +362,6 @@ _IN_PLACE_PAGED_KV_DTYPES = (
 )
 
 
->>>>>>> 082a7328a (fix(qsa): keep packed-NVFP4 and offloaded KV on the gather prefill path)
 def _gather_cp_kv(
     layer, k: torch.Tensor, v: torch.Tensor, forward_batch
 ) -> Tuple[torch.Tensor, torch.Tensor]:
