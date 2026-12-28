@@ -90,7 +90,7 @@ class ExecFeatures(msgspec.Struct):
     enable_mm_dtype: A[
         Literal["bf16", "fp8_e3m4"],
         "Store the vision tower's MLP projections (every block's linear_fc1 and "
-        "linear_fc2, plus the merger and deepstack mergers: 67% of the visual "
+        "linear_fc2, plus the merger and deepstack mergers: 67%% of the visual "
         "matmul bytes) in FP8 e3m4 codes with 128x128 block scales at load time "
         "(SM120 only, ignored elsewhere; the BF16 weights are released). The "
         "4304-wide intermediate is zero-padded to 4352 for the block contract; "
