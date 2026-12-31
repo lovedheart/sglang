@@ -135,6 +135,41 @@ class TestSm12xCsfScales(CustomTestCase):
                     f"exception overrides lost or misplaced bytes ({label})",
                 )
 
+    def test_shared_route_mask_matches_per_call(self):
+        """One mask built for shared ids must expand both projections exactly."""
+        from sglang.srt.layers.moe.csf_nvfp4 import (
+            build_route_mask,
+            expand_csf_scales,
+            sf_scratch,
+        )
+
+        b13, sf13, b2, sf2 = self._bundles()
+        self.assertTrue(b13 and b2)
+        torch.manual_seed(5)
+        ids = torch.randint(0, self.E, (6, self.TOPK), dtype=torch.int32, device="cuda")
+        ids.view(-1)[0] = -1  # shared mask must ignore pads identically
+        mask = build_route_mask(ids, self.E)
+        for b, sf in ((b13, sf13), (b2, sf2)):
+            original = sf.view(torch.uint8)
+            # One arena per shape (the production contract): expand,
+            # snapshot, re-fill, expand with the shared mask, compare.
+            arena = sf_scratch(tuple(original.shape), torch.device("cuda"))
+            arena.fill_(0xAA)
+            expand_csf_scales(b, ids, arena)  # per-call mask
+            ref = arena.clone()
+            arena.fill_(0xAA)
+            expand_csf_scales(b, ids, arena, mask)  # runner path
+            self.assertTrue(
+                torch.equal(ref, arena),
+                "shared-mask expansion differs from per-call",
+            )
+            self.assertTrue(
+                torch.equal(
+                    arena[ids[ids >= 0].unique()], original[ids[ids >= 0].unique()]
+                ),
+                "shared-mask path corrupted an active expert",
+            )
+
     def test_expand_only_routed_experts(self):
         from sglang.srt.layers.moe.csf_nvfp4 import expand_csf_scales, sf_scratch
 

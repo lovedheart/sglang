@@ -241,30 +241,44 @@ def _expand_exceptions_kernel(
         idx += 1
 
 
-def expand_csf_scales(
-    bundle: CsfScaleBundle,
-    topk_ids: torch.Tensor,
-    out: torch.Tensor,
-) -> None:
-    """Decode the experts of ``bundle`` that appear in ``topk_ids`` into ``out``.
+def build_route_mask(topk_ids: torch.Tensor, e: int) -> torch.Tensor:
+    """Byte mask of which experts appear in ``topk_ids`` (persistent buffer).
 
-    Capture-safe: no host syncs and no allocation; ``topk_ids`` is read on
-    device, so routing may change between CUDA-graph replays.
+    Split out so one fused MoE launch builds it once for its w13 and w2
+    expansions.  Capture-safe: allocate-once, device-only read of ids, no
+    host sync.
     """
-    e, rows, cols = out.shape
-    device = out.device
-    mask_key = (device, e)
-    mask = _MASKS.get(mask_key)
+    device = topk_ids.device
+    mask = _MASKS.get((device, e))
     if mask is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("CSF route mask must be allocated before capture")
         mask = torch.empty(e, dtype=torch.int8, device=device)
-        _MASKS[mask_key] = mask
+        _MASKS[(device, e)] = mask
     mask.zero_()
     ids = topk_ids.view(-1)
     _route_mask_kernel[(triton.cdiv(ids.numel(), 1024),)](
         ids, mask, ids.numel(), e, BLOCK=1024
     )
+    return mask
+
+
+def expand_csf_scales(
+    bundle: CsfScaleBundle,
+    topk_ids: torch.Tensor,
+    out: torch.Tensor,
+    mask: torch.Tensor | None = None,
+) -> None:
+    """Decode the experts of ``bundle`` that appear in ``topk_ids`` into ``out``.
+
+    ``mask`` (see ``build_route_mask``) may be shared across bundles of the
+    same expert count routed by the same ids; one is built on demand.
+    Capture-safe: no host syncs and no allocation; ``topk_ids`` is read on
+    device, so routing may change between CUDA-graph replays.
+    """
+    e, rows, cols = out.shape
+    if mask is None:
+        mask = build_route_mask(topk_ids, e)
     _expand_kernel[(e, rows // _SLAB_ROWS, 1)](
         bundle.fixed,
         bundle.lut_inv,
