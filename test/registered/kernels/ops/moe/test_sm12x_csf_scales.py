@@ -149,6 +149,12 @@ class TestSm12xCsfScales(CustomTestCase):
         ids = torch.randint(0, self.E, (6, self.TOPK), dtype=torch.int32, device="cuda")
         ids.view(-1)[0] = -1  # shared mask must ignore pads identically
         mask = build_route_mask(ids, self.E)
+        # Content check against a host-computed one-hot: the singleton mask
+        # buffer would be rebuilt identically by a per-call build, so only
+        # this pins what build_route_mask must produce.
+        want = torch.zeros(self.E, dtype=torch.int8, device="cuda")
+        want[ids[ids >= 0].unique()] = 1
+        self.assertTrue(torch.equal(mask, want), "route mask content wrong")
         for b, sf in ((b13, sf13), (b2, sf2)):
             original = sf.view(torch.uint8)
             # One arena per shape (the production contract): expand,

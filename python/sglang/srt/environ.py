@@ -1863,8 +1863,9 @@ class Envs:
     # lossless), and each MoE launch expands only the routed experts back to
     # byte-identical swizzled storage in a persistent arena.  Decode and
     # prefill kernels consume the expanded scales unchanged (bit-exact).
-    # Off by default: costs one small expand kernel pair per MoE layer
-    # forward.  Incompatible with the whole-payload scale caches -- skipped
+    # Off by default: costs one route-mask build + one expand kernel pair
+    # per projection per MoE layer forward.  Incompatible with the
+    # whole-payload scale caches -- skipped
     # for the W4A8 FP8 weight cache and for the W4A4 prefill arm (its
     # Cauchy-Schwarz bound dequantizes every expert once, keyed on the
     # scale pointer, which under CSF is the routed-experts-only arena).

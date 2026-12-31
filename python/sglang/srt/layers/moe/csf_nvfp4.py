@@ -279,6 +279,8 @@ def expand_csf_scales(
     e, rows, cols = out.shape
     if mask is None:
         mask = build_route_mask(topk_ids, e)
+    elif mask.shape[0] != e:
+        raise ValueError(f"route mask covers {mask.shape[0]} experts, out has {e}")
     _expand_kernel[(e, rows // _SLAB_ROWS, 1)](
         bundle.fixed,
         bundle.lut_inv,
