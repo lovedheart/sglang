@@ -251,7 +251,8 @@ def _w4a16_workspace(
     dtypes = (torch.float32, torch.int32, torch.bfloat16)
 
     def _sizes(tokens: int):
-        return kmod._entry(tokens, h, i, n13, e, topk, torch.device(device))[2]
+        entry = kmod._entry(tokens, h, i, n13, e, topk, torch.device(device))
+        return entry[0], entry[2]
 
     def _bytes(sizes):
         return sum(
@@ -260,17 +261,33 @@ def _w4a16_workspace(
         )
 
     try:
-        sizes = _sizes(bucket)
+        persistent, sizes = _sizes(bucket)
         need = _bytes(sizes)
     except (ImportError, AttributeError, TypeError, RuntimeError, ValueError) as exc:
-        sizes, need = None, 0
+        logger.debug("sm12x W4A16 workspace sizing failed, falling back: %s", exc)
+        persistent, sizes, need = False, None, 0
     key = (h, i, n13, e, topk, device)
-    if sizes is not None:
+    # The persistent arm's counters are atomic dispensers that must start
+    # zeroed; every bucket's arena view begins at offset 0 and the FP32
+    # span grows with T, so a larger bucket's partials would land in a
+    # smaller bucket's counter region.  Keep dedicated buffers there.
+    if sizes is not None and not persistent:
         arena = _W4A16_ARENAS.get(key)
         if arena is None:
             upper = _w4a16_upper_tokens(bucket)
             if upper is not None and upper >= bucket:
-                cap = _bytes(_sizes(upper))
+                try:
+                    up_persistent, up_sizes = _sizes(upper)
+                    cap = need if up_persistent else _bytes(up_sizes)
+                except (
+                    ImportError,
+                    AttributeError,
+                    TypeError,
+                    RuntimeError,
+                    ValueError,
+                ) as exc:
+                    logger.debug("sm12x W4A16 arena upper sizing failed: %s", exc)
+                    cap = need
                 if cap >= need:
                     # Zeros once: matches allocate_workspace's per-buffer
                     # torch.zeros; kernels restore counters to zero on exit.
@@ -531,8 +548,18 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
     w4a4_min = envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get()
     # Large batches (typically prefill chunks) go through the W4A4 sibling
     # kernel, ~1.4x faster than W4A16 here, at the cost of quantizing
-    # activations to NVFP4.
-    use_w4a4 = w4a4_min > 0 and quant_info.a13_gs is not None and t >= w4a4_min
+    # activations to NVFP4.  CSF layers cannot take this arm: its
+    # Cauchy-Schwarz bound cache (_cs_tensor in sm12x_nvfp4_w4a4v3_moe)
+    # keys on the scale data-pointer and dequantizes every expert once,
+    # but under CSF the scales are the shared expansion arena holding only
+    # this batch's routed experts -- the bound would be computed from
+    # foreign (or uninitialized) scale bytes and cached forever.
+    use_w4a4 = (
+        w4a4_min > 0
+        and quant_info.a13_gs is not None
+        and quant_info.csf13 is None
+        and t >= w4a4_min
+    )
     # W4A8 sibling arm (sm12x_nvfp4_w4a8_moe Triton kernel on the canonical
     # swizzled payload): FP8-e4m3 activations, ~3x faster than W4A16 at
     # prefill sizes with ~3x lower error than W4A4, so it takes precedence

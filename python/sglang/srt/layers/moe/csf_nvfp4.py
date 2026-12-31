@@ -151,9 +151,7 @@ def sf_scratch(shape: tuple[int, int, int], device: torch.device) -> torch.Tenso
             raise RuntimeError("CSF scratch must be allocated before graph capture")
         buf = torch.empty(shape, dtype=torch.uint8, device=device)
         _SCRATCH[key] = buf
-        logger.info(
-            "CSF: allocated swizzled-scale scratch %.1f MB", buf.numel() / 1e6
-        )
+        logger.info("CSF: allocated swizzled-scale scratch %.1f MB", buf.numel() / 1e6)
     return buf
 
 
@@ -206,9 +204,7 @@ def _expand_kernel(
     vals = (bases[:, None] + nib) & 0xFF
     vals = tl.load(lut_ptr + vals, mask=cmask[None, :], other=0)  # inverse LUT
     out_rows = pid_s * 16 + row
-    tl.store(
-        out_e + out_rows[:, None] * cols + col[None, :], vals, mask=cmask[None, :]
-    )
+    tl.store(out_e + out_rows[:, None] * cols + col[None, :], vals, mask=cmask[None, :])
 
 
 @triton.jit
@@ -220,7 +216,6 @@ def _expand_exceptions_kernel(
     out_ptr,
     rows,
     cols,
-    stride_out_e,
 ):
     """Apply a slab's exception overrides (positions flat within the matrix).
 
@@ -230,7 +225,7 @@ def _expand_exceptions_kernel(
     """
     pid_e = tl.program_id(0)
     pid_s = tl.program_id(1)
-    if tl.load(mask_ptr + pid_e) == 0:
+    if tl.load(mask_ptr + pid_e) == 0:  # inactive expert: keep scratch untouched
         return
     start = tl.load(off_ptr + pid_e * (rows // 16) + pid_s)
     end = tl.load(off_ptr + pid_e * (rows // 16) + pid_s + 1)
@@ -291,6 +286,5 @@ def expand_csf_scales(
             out,
             rows,
             cols,
-            rows * cols,
             num_warps=1,
         )

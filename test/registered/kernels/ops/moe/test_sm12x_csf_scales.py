@@ -2,8 +2,10 @@
 
 Covers the three contracts the feature rests on:
   1. ``encode_swizzled_sf`` round-trips losslessly (expand == original
-     swizzled bytes) and rejects payloads whose compression ratio is below
-     the profitability threshold (keeps raw scales).
+     swizzled bytes) -- for pure nibble payloads and for payloads with
+     exception overrides (rows whose codes exceed the 16-value window) --
+     and rejects payloads whose compression ratio is below the
+     profitability threshold (keeps raw scales).
   2. ``expand_csf_scales`` writes only routed experts and is exact for them.
   3. ``run_moe_w4a16`` with CSF-expanded scales is bit-identical to the raw
      scales (the kernel is unchanged; the scratch restores exact bytes).
@@ -39,6 +41,23 @@ def _swizzled_sf(e, n, k, device, seed):
     jit = torch.randint(0, 4, (e, n, k), device=device, generator=g)
     lin = palette[(band + jit).clamp_(0, 25).long()]
     return swizzle_blockscale(lin).contiguous()
+
+
+def _swizzled_sf_with_exceptions(e, n, k, device, seed, every=32):
+    """Locality payload with every ``every``-th swizzled row overwritten
+    with full-palette draws: such a row spans more distinct codes than the
+    CSF window (16 per row) can encode as nibble deltas, so the encoder is
+    forced to emit exceptions and the expand override kernel + uint32
+    unpack get executed.  Sparse rows keep the overall ratio profitable.
+    """
+    sf = _swizzled_sf(e, n, k, device, seed).view(torch.uint8).clone()
+    g = torch.Generator(device=device)
+    g.manual_seed(seed + 1000)
+    palette = torch.linspace(0.03, 0.45, 26, device=device).to(torch.float8_e4m3fn)
+    rows = torch.arange(0, n, every, device=device)
+    wide = torch.randint(0, 26, (e, rows.numel(), k), device=device, generator=g)
+    sf[:, rows] = palette[wide.long()].view(torch.uint8)
+    return sf.view(torch.float8_e4m3fn)
 
 
 @unittest.skipUnless(_NEEDS_CUDA, "CSF expand kernels require SM120+")
@@ -78,9 +97,36 @@ class TestSm12xCsfScales(CustomTestCase):
         original = sf13.view(torch.uint8)
         out = sf_scratch(tuple(original.shape), torch.device("cuda"))
         out.fill_(0)
-        ids = torch.arange(self.E, dtype=torch.int32, device="cuda").view(2, self.E // 2)
+        ids = torch.arange(self.E, dtype=torch.int32, device="cuda").view(
+            2, self.E // 2
+        )
         expand_csf_scales(b13, ids, out)
         self.assertTrue(torch.equal(out, original))
+
+    def test_expand_exception_payload(self):
+        """Rows exceeding the 16-value window must round-trip via overrides."""
+        from sglang.srt.layers.moe.csf_nvfp4 import (
+            encode_swizzled_sf,
+            expand_csf_scales,
+            sf_scratch,
+        )
+
+        e = self.E
+        sf = _swizzled_sf_with_exceptions(e, 2 * self.I, self.H // 16, "cuda", 11)
+        b = encode_swizzled_sf(sf.view(torch.uint8))
+        self.assertIsNotNone(b, "sparse-wide payload must still compress")
+        self.assertGreater(b.ratio, 1.05)
+        self.assertGreater(
+            b.exceptions.numel(), 0, "payload must force the exception path"
+        )
+        original = sf.view(torch.uint8)
+        out = sf_scratch(tuple(original.shape), torch.device("cuda"))
+        out.fill_(0)
+        ids = torch.arange(e, dtype=torch.int32, device="cuda").view(2, e // 2)
+        expand_csf_scales(b, ids, out)
+        self.assertTrue(
+            torch.equal(out, original), "exception overrides lost or misplaced bytes"
+        )
 
     def test_expand_only_routed_experts(self):
         from sglang.srt.layers.moe.csf_nvfp4 import expand_csf_scales, sf_scratch
@@ -108,9 +154,7 @@ class TestSm12xCsfScales(CustomTestCase):
         # windowed delta format (measured ratio < 1): must return None.
         g = torch.Generator(device="cuda")
         g.manual_seed(7)
-        palette = torch.linspace(0.03, 0.45, 26, device="cuda").to(
-            torch.float8_e4m3fn
-        )
+        palette = torch.linspace(0.03, 0.45, 26, device="cuda").to(torch.float8_e4m3fn)
         idx = torch.randint(0, 26, (4, 256, 64), device="cuda", generator=g)
         sf = palette[idx.long()].contiguous().view(torch.uint8)
         self.assertIsNone(encode_swizzled_sf(sf))
@@ -139,7 +183,9 @@ class TestSm12xCsfScales(CustomTestCase):
             g = torch.Generator(device=dev)
             g.manual_seed(100 + T)
             hs = torch.randn(T, H, dtype=torch.bfloat16, device=dev, generator=g)
-            ids = torch.randint(0, e, (T, TOPK), dtype=torch.int32, device=dev, generator=g)
+            ids = torch.randint(
+                0, e, (T, TOPK), dtype=torch.int32, device=dev, generator=g
+            )
             wts = torch.rand(T, TOPK, dtype=torch.float32, device=dev, generator=g)
             ws = allocate_workspace(
                 num_tokens=T,
@@ -172,9 +218,7 @@ class TestSm12xCsfScales(CustomTestCase):
             )
             torch.cuda.synchronize()
             self.assertTrue(bool(o_csf.isfinite().all()))
-            self.assertTrue(
-                torch.equal(o_raw, o_csf), f"CSF path diverged at T={T}"
-            )
+            self.assertTrue(torch.equal(o_raw, o_csf), f"CSF path diverged at T={T}")
 
 
 if __name__ == "__main__":

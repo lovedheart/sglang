@@ -3635,10 +3635,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer.sm12x_csf13 = b13
         layer.sm12x_csf2 = b2
         freed = (
-            b13.raw_bytes
-            - b13.compressed_bytes
-            + b2.raw_bytes
-            - b2.compressed_bytes
+            b13.raw_bytes - b13.compressed_bytes + b2.raw_bytes - b2.compressed_bytes
         )
         # Drop the raw swizzled payload (and the TRTLLM placeholder alias
         # that references the same storage); the runner reads CSF + scratch
@@ -3649,10 +3646,6 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         layer.w2_weight_scale.data = torch.empty(
             0, dtype=layer.w2_weight_scale.dtype, device="cpu"
         )
-        if getattr(layer, "w13_blockscale_swizzled", None) is not None:
-            layer.w13_blockscale_swizzled.data = torch.empty(0, dtype=torch.uint8, device="cpu")
-        if getattr(layer, "w2_blockscale_swizzled", None) is not None:
-            layer.w2_blockscale_swizzled.data = torch.empty(0, dtype=torch.uint8, device="cpu")
         logger.debug(
             "sm12x CSF: layer compressed, freed %.1f MB of raw block scales",
             freed / 1e6,
