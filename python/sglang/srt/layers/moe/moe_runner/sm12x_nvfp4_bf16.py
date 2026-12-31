@@ -199,24 +199,28 @@ def _w4a4_workspace(
 _W4A16_ARENAS: dict[tuple, torch.Tensor] = {}  # geometry+device -> one uint8 arena
 
 
-def _w4a16_upper_tokens(bucket: int) -> int | None:
+def _w4a16_upper_tokens(bucket: int, h: int, i: int, n13: int) -> int | None:
     """Upper bound on token buckets the W4A16 arm can be asked for.
 
     Full coverage of the batcher's own bucket space (ladder cap and every
-    rounding outcome below ``max_prefill_tokens``); with a W4A4/W4A8 hybrid
-    threshold active, larger batches never dispatch to W4A16, so the arena
-    only needs to cover one bucket past the threshold.  Under CSF that
-    premise holds only for W4A8: the W4A4 arm is gated off CSF layers (its
-    whole-payload scale cache cannot read the expansion arena), so large
-    batches still dispatch to W4A16 and the arena must cover them.
+    rounding outcome below ``max_prefill_tokens``); a hybrid threshold lets
+    the arena cover only one bucket past it only if the arm taking larger
+    batches can actually dispatch on this geometry and is not gated off --
+    W4A4 needs the gated layout and never runs under CSF; W4A8 needs the
+    fused tile divisibility (I % 128, H % 256) besides its threshold.
+    Otherwise W4A16 keeps seeing the larger batches and must cover them.
     """
     upper = _w4a4_upper_tokens(bucket)
     if upper is None:
         return None
-    thresholds = [envs.SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS.get()]
-    if not envs.SGLANG_SM12X_CSF.get():
-        thresholds.append(envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get())
-    thresholds = [t for t in thresholds if t > 0]
+    is_gated = n13 == 2 * i
+    thresholds = []
+    t4 = envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get()
+    if t4 > 0 and is_gated and not envs.SGLANG_SM12X_CSF.get():
+        thresholds.append(t4)
+    t8 = envs.SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS.get()
+    if t8 > 0 and is_gated and i % 128 == 0 and h % 256 == 0:
+        thresholds.append(t8)
     if thresholds:
         largest = _map_to_bucket(max(min(thresholds) - 1, 1), upper)
         upper = min(upper, max(bucket, largest))
@@ -273,7 +277,7 @@ def _w4a16_workspace(
     if sizes is not None and not persistent:
         arena = _W4A16_ARENAS.get(key)
         if arena is None:
-            upper = _w4a16_upper_tokens(bucket)
+            upper = _w4a16_upper_tokens(bucket, h, i, n13)
             if upper is not None and upper >= bucket:
                 try:
                     up_persistent, up_sizes = _sizes(upper)

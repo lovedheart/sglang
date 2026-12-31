@@ -195,6 +195,100 @@ class TestSm12xCsfScales(CustomTestCase):
             self.assertTrue(torch.equal(out[e], original[e]), f"expert {e} mismatched")
         self.assertTrue(bool((out[inactive] == 0xAA).all()))
 
+    def test_w4a8_pad_rows_stale_arena_safe(self):
+        """W4A8 (canonical swizzled scales, bucket-padded ids) must not let
+        stale arena bytes reach real rows.
+
+        The arena holds only this batch's routed experts; inactive rows
+        carry whatever a previous layer's expansion left -- here NaN e4m3
+        (0x7F).  The fused W4A8 arm pads ids to the bucket with ``e``,
+        clamps to ``e - 1`` (an expert kept inactive here), and slices
+        ``out[:t]``; this pins that the padding + stale rows neither NaN
+        nor shift the real-token outputs (byte-equal to the same padded
+        run over exact scales).
+        """
+        from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import run_moe_w4a8
+        from sglang.srt.layers.moe.csf_nvfp4 import (
+            build_route_mask,
+            expand_csf_scales,
+            sf_scratch,
+        )
+
+        b13, sf13, b2, sf2 = self._bundles()
+        self.assertTrue(b13 and b2)
+        e, H, I, TOPK = self.E, self.H, self.I, self.TOPK
+        dev = "cuda"
+        g = torch.Generator(device=dev)
+        g.manual_seed(21)
+        w13 = torch.randint(0, 256, (e, 2 * I, H // 2), dtype=torch.uint8, device=dev)
+        w2 = torch.randint(0, 256, (e, H, I // 2), dtype=torch.uint8, device=dev)
+        gs = torch.rand(e, 2, device=dev, generator=g)
+        gs13 = gs[:, 0].float().contiguous()
+        gs2 = gs[:, 1].float().contiguous()
+        sc13 = sf_scratch(tuple(sf13.view(torch.uint8).shape), torch.device(dev))
+        sc2 = sf_scratch(tuple(sf2.view(torch.uint8).shape), torch.device(dev))
+        T, bucket = 4, 8  # padded run: the fused arm pads to the bucket
+        # Route only experts 0..e-5: e-1 (the pad clamp target) and three
+        # others stay stale.
+        ids = torch.randint(
+            0, e - 4, (T, TOPK), dtype=torch.int32, device=dev, generator=g
+        )
+        wts = torch.rand(T, TOPK, dtype=torch.float32, device=dev, generator=g)
+        x = torch.randn(T, H, dtype=torch.bfloat16, device=dev, generator=g)
+        ids_pad = torch.full((bucket, TOPK), e, dtype=torch.int32, device=dev)
+        ids_pad[:T] = ids
+        ids_pad = ids_pad.clamp(min=-1, max=e - 1)
+        wts_pad = torch.zeros(bucket, TOPK, dtype=torch.float32, device=dev)
+        wts_pad[:T] = wts
+        x_pad = torch.zeros(bucket, H, dtype=torch.bfloat16, device=dev)
+        x_pad[:T] = x
+        mask = build_route_mask(ids, e)
+        # Stale state: NaN scale bytes everywhere, then the batch's routed
+        # experts expand their exact bytes -- inactive rows (incl. the
+        # pad-clamped e-1) stay NaN.
+        sc13.fill_(0x7F)
+        sc2.fill_(0x7F)
+        expand_csf_scales(b13, ids, sc13, mask)
+        expand_csf_scales(b2, ids, sc2, mask)
+        out_stale = run_moe_w4a8(
+            x_pad,
+            ids_pad,
+            wts_pad,
+            w13,
+            sc13.view(torch.float8_e4m3fn),
+            gs13,
+            w2,
+            sc2.view(torch.float8_e4m3fn),
+            gs2,
+            sf_swizzled=True,
+        )
+        torch.cuda.synchronize()
+        self.assertTrue(
+            bool(out_stale[:T].isfinite().all()),
+            "stale/NaN arena rows or pad-clamped rows leaked NaN into W4A8 real rows",
+        )
+        # Same padded run over fully exact scales: real rows must be byte-
+        # equal (identical tiles feed them), pinning inertness, not luck.
+        sc13.copy_(sf13.view(torch.uint8))
+        sc2.copy_(sf2.view(torch.uint8))
+        out_exact = run_moe_w4a8(
+            x_pad,
+            ids_pad,
+            wts_pad,
+            w13,
+            sc13.view(torch.float8_e4m3fn),
+            gs13,
+            w2,
+            sc2.view(torch.float8_e4m3fn),
+            gs2,
+            sf_swizzled=True,
+        )
+        torch.cuda.synchronize()
+        self.assertTrue(
+            torch.equal(out_stale[:T], out_exact[:T]),
+            "stale arena rows changed W4A8 real-token outputs",
+        )
+
     def test_rejects_uncompressible_payload(self):
         from sglang.srt.layers.moe.csf_nvfp4 import encode_swizzled_sf
 
