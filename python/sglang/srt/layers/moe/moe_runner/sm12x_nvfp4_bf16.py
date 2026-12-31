@@ -110,7 +110,7 @@ def _w4a4_upper_tokens(bucket: int) -> int | None:
     """Upper bound on token counts the W4A4 arm can request (prefill batches
     dominate; above the bucket-ladder cap sizes round up to powers of two)."""
     try:
-        from sglang.srt.server_args import get_server_args
+        from sglang.srt.runtime_context import get_server_args
 
         t = int(get_server_args().max_prefill_tokens or 0)
     except (ImportError, RuntimeError, TypeError, ValueError):
@@ -190,6 +190,111 @@ def _w4a4_workspace(
     )
 
 
+_W4A16_ARENAS: dict[tuple, torch.Tensor] = {}  # geometry+device -> one uint8 arena
+
+
+def _w4a16_upper_tokens(bucket: int) -> int | None:
+    """Upper bound on token buckets the W4A16 arm can be asked for.
+
+    Full coverage of the batcher's own bucket space (ladder cap and every
+    rounding outcome below ``max_prefill_tokens``); with a W4A4/W4A8 hybrid
+    threshold active, larger batches never dispatch to W4A16, so the arena
+    only needs to cover one bucket past the threshold.
+    """
+    upper = _w4a4_upper_tokens(bucket)
+    if upper is None:
+        return None
+    thresholds = [
+        t
+        for t in (
+            envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get(),
+            envs.SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS.get(),
+        )
+        if t > 0
+    ]
+    if thresholds:
+        largest = _map_to_bucket(max(min(thresholds) - 1, 1), upper)
+        upper = min(upper, max(bucket, largest))
+    return upper
+
+
+def _w4a16_workspace(
+    bucket: int,
+    h: int,
+    i: int,
+    n13: int,
+    e: int,
+    topk: int,
+    device: torch.device,
+) -> list[torch.Tensor]:
+    """One shared scratch region per geometry, sized for the largest bucket.
+
+    The FP32 partial + int32 counter + BF16 staging scratch is linear in the
+    token count, and graph capture walks the whole bucket ladder once, so a
+    per-bucket ``allocate_workspace`` pins one scratch set per captured size
+    (~220 KB per captured token on the 4..4096 ladder, 6L/16E geometry).
+    Every bucket instead views a prefix of one max-bucket buffer: per-layer
+    sequential execution means no two launches share it concurrently, the
+    kernels' self-clean-on-exit contract keeps counters zeroed between
+    launches, and FP32 partials are fully overwritten before being read, so
+    sharing is exactly as safe as per-bucket reuse. Address stability comes
+    from allocating once and never resizing, like the W4A4 arena.
+    """
+    from sglang.kernels.ops.moe import sm12x_nvfp4_w4a16_moe as kmod
+
+    dtypes = (torch.float32, torch.int32, torch.bfloat16)
+
+    def _sizes(tokens: int):
+        return kmod._entry(tokens, h, i, n13, e, topk, torch.device(device))[2]
+
+    def _bytes(sizes):
+        return sum(
+            (n * d.itemsize + _ARENA_ALIGN - 1) // _ARENA_ALIGN * _ARENA_ALIGN
+            for n, d in zip(sizes, dtypes)
+        )
+
+    try:
+        sizes = _sizes(bucket)
+        need = _bytes(sizes)
+    except (ImportError, AttributeError, TypeError, RuntimeError, ValueError) as exc:
+        sizes, need = None, 0
+    key = (h, i, n13, e, topk, device)
+    if sizes is not None:
+        arena = _W4A16_ARENAS.get(key)
+        if arena is None:
+            upper = _w4a16_upper_tokens(bucket)
+            if upper is not None and upper >= bucket:
+                cap = _bytes(_sizes(upper))
+                if cap >= need:
+                    # Zeros once: matches allocate_workspace's per-buffer
+                    # torch.zeros; kernels restore counters to zero on exit.
+                    arena = torch.zeros(
+                        cap + _ARENA_SLACK, dtype=torch.uint8, device=device
+                    )
+                    _W4A16_ARENAS[key] = arena
+        if arena is not None and arena.numel() >= need:
+            ws = []
+            off = 0
+            for n, dtype in zip(sizes, dtypes):
+                nbytes = (
+                    (n * dtype.itemsize + _ARENA_ALIGN - 1)
+                    // _ARENA_ALIGN
+                    * _ARENA_ALIGN
+                )
+                ws.append(arena[off : off + n * dtype.itemsize].view(dtype))
+                off += nbytes
+            return ws
+    return allocate_workspace(
+        num_tokens=bucket,
+        hidden_size=h,
+        intermediate_size=i,
+        num_experts=e,
+        top_k=topk,
+        is_gated=n13 == 2 * i,
+        device=device,
+    )
+
+
 def _workspace(
     bucket: int,
     h: int,
@@ -213,15 +318,7 @@ def _workspace(
         elif w4a4:
             ws = _w4a4_workspace(bucket, h, i, n13, e, topk, device)
         else:
-            ws = allocate_workspace(
-                num_tokens=bucket,
-                hidden_size=h,
-                intermediate_size=i,
-                num_experts=e,
-                top_k=topk,
-                is_gated=n13 == 2 * i,
-                device=device,
-            )
+            ws = _w4a16_workspace(bucket, h, i, n13, e, topk, device)
         _WORKSPACE_CACHE[key] = ws
     return ws
 
