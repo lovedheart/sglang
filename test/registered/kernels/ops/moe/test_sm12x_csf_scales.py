@@ -112,21 +112,28 @@ class TestSm12xCsfScales(CustomTestCase):
         )
 
         e = self.E
-        sf = _swizzled_sf_with_exceptions(e, 2 * self.I, self.H // 16, "cuda", 11)
-        b = encode_swizzled_sf(sf.view(torch.uint8))
-        self.assertIsNotNone(b, "sparse-wide payload must still compress")
-        self.assertGreater(b.ratio, 1.05)
-        self.assertGreater(
-            b.exceptions.numel(), 0, "payload must force the exception path"
-        )
-        original = sf.view(torch.uint8)
-        out = sf_scratch(tuple(original.shape), torch.device("cuda"))
-        out.fill_(0)
-        ids = torch.arange(e, dtype=torch.int32, device="cuda").view(2, e // 2)
-        expand_csf_scales(b, ids, out)
-        self.assertTrue(
-            torch.equal(out, original), "exception overrides lost or misplaced bytes"
-        )
+        # Both serving geometries: w13 [2I, H/16] and w2 [H, I/16].
+        for label, n, k in (
+            ("w13", 2 * self.I, self.H // 16),
+            ("w2", self.H, self.I // 16),
+        ):
+            with self.subTest(geometry=label):
+                sf = _swizzled_sf_with_exceptions(e, n, k, "cuda", 11)
+                b = encode_swizzled_sf(sf.view(torch.uint8))
+                self.assertIsNotNone(b, "sparse-wide payload must still compress")
+                self.assertGreater(b.ratio, 1.05)
+                self.assertGreater(
+                    b.exceptions.numel(), 0, "payload must force the exception path"
+                )
+                original = sf.view(torch.uint8)
+                out = sf_scratch(tuple(original.shape), torch.device("cuda"))
+                out.fill_(0)
+                ids = torch.arange(e, dtype=torch.int32, device="cuda").view(2, e // 2)
+                expand_csf_scales(b, ids, out)
+                self.assertTrue(
+                    torch.equal(out, original),
+                    f"exception overrides lost or misplaced bytes ({label})",
+                )
 
     def test_expand_only_routed_experts(self):
         from sglang.srt.layers.moe.csf_nvfp4 import expand_csf_scales, sf_scratch

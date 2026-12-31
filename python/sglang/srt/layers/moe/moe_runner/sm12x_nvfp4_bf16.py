@@ -205,19 +205,18 @@ def _w4a16_upper_tokens(bucket: int) -> int | None:
     Full coverage of the batcher's own bucket space (ladder cap and every
     rounding outcome below ``max_prefill_tokens``); with a W4A4/W4A8 hybrid
     threshold active, larger batches never dispatch to W4A16, so the arena
-    only needs to cover one bucket past the threshold.
+    only needs to cover one bucket past the threshold.  Under CSF that
+    premise holds only for W4A8: the W4A4 arm is gated off CSF layers (its
+    whole-payload scale cache cannot read the expansion arena), so large
+    batches still dispatch to W4A16 and the arena must cover them.
     """
     upper = _w4a4_upper_tokens(bucket)
     if upper is None:
         return None
-    thresholds = [
-        t
-        for t in (
-            envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get(),
-            envs.SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS.get(),
-        )
-        if t > 0
-    ]
+    thresholds = [envs.SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS.get()]
+    if not envs.SGLANG_SM12X_CSF.get():
+        thresholds.append(envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get())
+    thresholds = [t for t in thresholds if t > 0]
     if thresholds:
         largest = _map_to_bucket(max(min(thresholds) - 1, 1), upper)
         upper = min(upper, max(bucket, largest))
