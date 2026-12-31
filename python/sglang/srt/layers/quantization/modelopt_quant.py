@@ -3613,6 +3613,51 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 ratio * _amax(getattr(layer, "w2_input_scale", None))
             )
 
+        if envs.SGLANG_SM12X_CSF.get():
+            self._maybe_attach_sm12x_csf(layer)
+
+    def _maybe_attach_sm12x_csf(self, layer: torch.nn.Module) -> None:
+        """Compress this layer's swizzled e4m3 scales into CSF, freeing raw.
+
+        See ``sglang.srt.layers.moe.csf_nvfp4``: lossless CSF (value-LUT
+        remapped, per-16-row-slab bases + nibble deltas + exceptions) keeps
+        ~54% of the scale bytes on modelopt exports; every MoE launch
+        expands the routed experts back to byte-identical swizzled storage
+        in a persistent scratch, so kernels stay bit-exact.  Layers whose
+        tensors do not compress above the threshold keep the raw payload.
+        """
+        from sglang.srt.layers.moe.csf_nvfp4 import encode_swizzled_sf
+
+        b13 = encode_swizzled_sf(layer.w13_weight_scale.data.view(torch.uint8))
+        b2 = encode_swizzled_sf(layer.w2_weight_scale.data.view(torch.uint8))
+        if b13 is None or b2 is None:
+            return
+        layer.sm12x_csf13 = b13
+        layer.sm12x_csf2 = b2
+        freed = (
+            b13.raw_bytes
+            - b13.compressed_bytes
+            + b2.raw_bytes
+            - b2.compressed_bytes
+        )
+        # Drop the raw swizzled payload (and the TRTLLM placeholder alias
+        # that references the same storage); the runner reads CSF + scratch
+        # instead.  Weight reload paths must re-run prepare to restore.
+        layer.w13_weight_scale.data = torch.empty(
+            0, dtype=layer.w13_weight_scale.dtype, device="cpu"
+        )
+        layer.w2_weight_scale.data = torch.empty(
+            0, dtype=layer.w2_weight_scale.dtype, device="cpu"
+        )
+        if getattr(layer, "w13_blockscale_swizzled", None) is not None:
+            layer.w13_blockscale_swizzled.data = torch.empty(0, dtype=torch.uint8, device="cpu")
+        if getattr(layer, "w2_blockscale_swizzled", None) is not None:
+            layer.w2_blockscale_swizzled.data = torch.empty(0, dtype=torch.uint8, device="cpu")
+        logger.debug(
+            "sm12x CSF: layer compressed, freed %.1f MB of raw block scales",
+            freed / 1e6,
+        )
+
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Transform packed FP4 MoE weights and scales for the selected backend."""
         w13_interleaved = not self._takes_sm12x_mxfp6() and getattr(
@@ -4189,17 +4234,31 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                     "sm12x_nvfp4_bf16 does not support expert-parallel "
                     "expert_map remapping yet."
                 )
+            csf13 = getattr(layer, "sm12x_csf13", None)
+            csf2 = getattr(layer, "sm12x_csf2", None)
+            if csf13 is not None and csf2 is not None:
+                from sglang.srt.layers.moe.csf_nvfp4 import sf_scratch
+
+                dev = layer.w13_weight.device
+                w13_sf = sf_scratch((csf13.fixed.shape[0], csf13.rows, csf13.cols), dev)
+                w2_sf = sf_scratch((csf2.fixed.shape[0], csf2.rows, csf2.cols), dev)
+            else:
+                csf13 = csf2 = None
+                w13_sf = layer.w13_weight_scale.data
+                w2_sf = layer.w2_weight_scale.data
             quant_info = Sm12xNvfp4W4A16MoeQuantInfo(
                 w13=layer.w13_weight.data,
-                w13_sf=layer.w13_weight_scale.data,
+                w13_sf=w13_sf,
                 w13_gs=layer.w13_weight_scale_2.data,
                 w2=layer.w2_weight.data,
-                w2_sf=layer.w2_weight_scale.data,
+                w2_sf=w2_sf,
                 w2_gs=layer.w2_weight_scale_2.data,
                 a13_gs=getattr(layer, "w4a4_a13_gs", None),
                 a2_gs=getattr(layer, "w4a4_a2_gs", None),
                 mxfp6_w13=getattr(layer, "mxfp6_w13", None),
                 mxfp6_w2=getattr(layer, "mxfp6_w2", None),
+                csf13=csf13,
+                csf2=csf2,
             )
             return self.runner.run(dispatch_output, quant_info)
 

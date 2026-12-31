@@ -1856,6 +1856,16 @@ class Envs:
     # before the W4A4 one (accuracy-first when both are enabled).  0
     # (default) disables it.
     SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS = EnvInt(0)
+    # Store the sm12x_nvfp4_bf16 runner's e4m3 weight block scales as CSF
+    # (compressed scale factors, flashinfer quantization/csf.py) instead of
+    # raw swizzled bytes: at load, per-projection scales are value-LUT
+    # remapped + CSF-encoded (~1.87x smaller on modelopt NVFP4 exports,
+    # lossless), and each MoE launch expands only the routed experts back to
+    # byte-identical swizzled storage in a persistent arena.  Decode and
+    # prefill kernels consume the expanded scales unchanged (bit-exact).
+    # Off by default: costs one small expand kernel pair per MoE layer
+    # forward; incompatible with the W4A8 FP8 weight cache (skipped there).
+    SGLANG_SM12X_CSF = EnvBool(False)
     # FP8 weight cache for the SM12x W4A8 prefill kernel ("off" default):
     # the cache doubles the streamed weight bytes (3*E*I*H B per MoE
     # layer -- ~2.5 GB at E=512/H=2560/I=640, so a full 48-layer model

@@ -75,6 +75,12 @@ class Sm12xNvfp4W4A16MoeQuantInfo(MoeQuantInfo):
     # uint8)) for w13 [E,2I,H] and w2 [E,H,I].
     mxfp6_w13: tuple | None = None
     mxfp6_w2: tuple | None = None
+    # Optional CSF-compressed block scales (sglang.srt.layers.moe.csf_nvfp4).
+    # When set, w13_sf / w2_sf are the persistent expansion scratch (same
+    # swizzled layout, byte-identical after expansion) and the routed
+    # experts are re-expanded into it at the start of every fused call.
+    csf13: object | None = None
+    csf2: object | None = None
 
 
 # Scratch buffers are keyed by (bucket tokens, hidden, inter, N13, experts,
@@ -437,6 +443,11 @@ def _w4a8_fp8_cache(quant_info, npair: int, e: int):
         build_fp8_cache,
     )
 
+    if quant_info.csf13 is not None:
+        # CSF layers carry the shared expansion scratch as their *_sf: a
+        # per-pointer cache key would alias across layers. Skip the cache.
+        return None
+
     stacks = fp8_cache_stacks(envs.SGLANG_SM12X_W4A8_FPCACHE_MODE.get())
     if stacks is None:
         return None
@@ -504,6 +515,14 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
     t, h = hidden.shape
     if quant_info.mxfp6_w13 is not None:
         return _run_sm12x_mxfp6(hidden, topk_ids, topk_weights, quant_info)
+    if quant_info.csf13 is not None:
+        # CSF weight storage: restore this layer's routed-expert scales into
+        # the shared swizzled scratch before any arm reads w13_sf / w2_sf.
+        # Capture-safe (device-only reads), so decode graphs replay it.
+        from sglang.srt.layers.moe.csf_nvfp4 import expand_csf_scales
+
+        expand_csf_scales(quant_info.csf13, topk_ids, quant_info.w13_sf)
+        expand_csf_scales(quant_info.csf2, topk_ids, quant_info.w2_sf)
     e, n13, _ = quant_info.w13.shape
     i = quant_info.w2.shape[2] * 2
     topk = topk_ids.shape[1]
