@@ -1864,11 +1864,12 @@ class Envs:
     # byte-identical swizzled storage in a persistent arena.  Decode and
     # prefill kernels consume the expanded scales unchanged (bit-exact).
     # Off by default: costs one route-mask build + one expand kernel pair
-    # per projection per MoE layer forward.  Incompatible with the
-    # whole-payload scale caches -- skipped
-    # for the W4A8 FP8 weight cache and for the W4A4 prefill arm (its
-    # Cauchy-Schwarz bound dequantizes every expert once, keyed on the
-    # scale pointer, which under CSF is the routed-experts-only arena).
+    # per projection per MoE layer forward.  Whole-payload scale readers
+    # are handled, not skipped: the W4A8 FP8 weight cache stands down
+    # (pointer-keyed on the shared arena), and the W4A4 arm runs with a
+    # load-time activation bound (w4a4_cs, derived from the raw scales
+    # before the CSF attach frees them) instead of its pointer-keyed
+    # launch-time cache.
     SGLANG_SM12X_CSF = EnvBool(False)
     # FP8 weight cache for the SM12x W4A8 prefill kernel ("off" default):
     # the cache doubles the streamed weight bytes (3*E*I*H B per MoE

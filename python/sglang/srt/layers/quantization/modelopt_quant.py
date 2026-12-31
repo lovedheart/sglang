@@ -3637,6 +3637,20 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         freed = (
             b13.raw_bytes - b13.compressed_bytes + b2.raw_bytes - b2.compressed_bytes
         )
+        if getattr(layer, "w4a4_a13_gs", None) is not None:
+            # W4A4 activation bound: one scalar over the whole dequantized
+            # w2 block -- derive it now, while the raw scales are still
+            # resident; after CSF attach the arm would read a routed-experts-
+            # only arena (kernel launch-time _cs_tensor cannot see inactive
+            # experts).  Bypasses the pointer-keyed cache via _compute_cs.
+            from sglang.kernels.ops.moe.sm12x_nvfp4_w4a4v3_moe import _compute_cs
+
+            layer.w4a4_cs = _compute_cs(
+                layer.w2_weight.shape[2] * 2,
+                layer.w2_weight.data,
+                layer.w2_weight_scale.data,
+                layer.w2_weight_scale_2.data,
+            )
         # Drop the raw swizzled payload (and the TRTLLM placeholder alias
         # that references the same storage); the runner reads CSF + scratch
         # instead.  Weight reload paths must re-run prepare to restore.
@@ -4252,6 +4266,7 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 mxfp6_w2=getattr(layer, "mxfp6_w2", None),
                 csf13=csf13,
                 csf2=csf2,
+                w4a4_cs=getattr(layer, "w4a4_cs", None),
             )
             return self.runner.run(dispatch_output, quant_info)
 

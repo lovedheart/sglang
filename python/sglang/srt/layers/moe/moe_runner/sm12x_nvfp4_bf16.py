@@ -81,6 +81,10 @@ class Sm12xNvfp4W4A16MoeQuantInfo(MoeQuantInfo):
     # experts are re-expanded into it at the start of every fused call.
     csf13: object | None = None
     csf2: object | None = None
+    # W4A4 activation-quant bound precomputed at load from the full raw
+    # scales (only set for CSF layers; see _maybe_attach_sm12x_csf), so the
+    # W4A4 arm never needs a whole-payload read of the routed-only arena.
+    w4a4_cs: torch.Tensor | None = None
 
 
 # Scratch buffers are keyed by (bucket tokens, hidden, inter, N13, experts,
@@ -205,10 +209,11 @@ def _w4a16_upper_tokens(bucket: int, h: int, i: int, n13: int) -> int | None:
     Full coverage of the batcher's own bucket space (ladder cap and every
     rounding outcome below ``max_prefill_tokens``); a hybrid threshold lets
     the arena cover only one bucket past it only if the arm taking larger
-    batches can actually dispatch on this geometry and is not gated off --
-    W4A4 needs the gated layout and never runs under CSF; W4A8 needs the
-    fused tile divisibility (I % 128, H % 256) besides its threshold.
-    Otherwise W4A16 keeps seeing the larger batches and must cover them.
+    batches can actually dispatch on this geometry -- W4A4 needs the
+    gated SwiGLU layout (CSF layers carry a load-time bound, so they can
+    still take it); W4A8 needs the fused tile divisibility (I % 128,
+    H % 256) besides.  Otherwise W4A16 keeps seeing the larger batches and
+    must cover them.
     """
     upper = _w4a4_upper_tokens(bucket)
     if upper is None:
@@ -216,7 +221,7 @@ def _w4a16_upper_tokens(bucket: int, h: int, i: int, n13: int) -> int | None:
     is_gated = n13 == 2 * i
     thresholds = []
     t4 = envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get()
-    if t4 > 0 and is_gated and not envs.SGLANG_SM12X_CSF.get():
+    if t4 > 0 and is_gated:
         thresholds.append(t4)
     t8 = envs.SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS.get()
     if t8 > 0 and is_gated and i % 128 == 0 and h % 256 == 0:
@@ -554,16 +559,15 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
     w4a4_min = envs.SGLANG_SM12X_W4A4_PREFILL_MIN_TOKENS.get()
     # Large batches (typically prefill chunks) go through the W4A4 sibling
     # kernel, ~1.4x faster than W4A16 here, at the cost of quantizing
-    # activations to NVFP4.  CSF layers cannot take this arm: its
-    # Cauchy-Schwarz bound cache (_cs_tensor in sm12x_nvfp4_w4a4v3_moe)
-    # keys on the scale data-pointer and dequantizes every expert once,
-    # but under CSF the scales are the shared expansion arena holding only
-    # this batch's routed experts -- the bound would be computed from
-    # foreign (or uninitialized) scale bytes and cached forever.
+    # activations to NVFP4.  CSF layers may take this arm only with the
+    # load-time bound (quant_info.w4a4_cs): _cs_tensor would key its cache
+    # on the scale data-pointer and dequantize every expert once, but
+    # under CSF the scales are the shared arena holding only this batch's
+    # routed experts.  GEMM scale reads themselves are tile-wise.
     use_w4a4 = (
         w4a4_min > 0
         and quant_info.a13_gs is not None
-        and quant_info.csf13 is None
+        and (quant_info.csf13 is None or quant_info.w4a4_cs is not None)
         and t >= w4a4_min
     )
     # W4A8 sibling arm (sm12x_nvfp4_w4a8_moe Triton kernel on the canonical
@@ -649,6 +653,7 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
             quant_info.a2_gs,
             out,
             workspace=workspace,
+            cs=quant_info.w4a4_cs,
         )
     else:
         workspace = _workspace(bucket, h, i, n13, e, topk, hidden.device)

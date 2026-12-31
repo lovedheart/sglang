@@ -1475,39 +1475,47 @@ _E2M1_LUT = torch.tensor(
 _CS_CACHE: dict = {}
 
 
+def _compute_cs(
+    I: int, w2: torch.Tensor, w2_sf: torch.Tensor, w2_gs: torch.Tensor
+) -> torch.Tensor:
+    """The layer's activation-quant bound: max L2 norm over dequantized w2
+    row blocks.  Reads the WHOLE scale payload; callers whose scales are a
+    routed-experts-only arena (CSF layers) must precompute this at load and
+    pass it to run_moe_w4a4 instead of letting _cs_tensor see the arena."""
+    E, H, I2 = w2.shape
+    K = I // 16
+    sf = w2_sf.view(torch.uint8)
+    Ep, Mp, Kp = sf.shape
+    # invert the 128x4 swizzle permute (self-inverse dim order)
+    can = (
+        sf.view(E, Mp // 128, Kp // 4, 32, 4, 4)
+        .permute(0, 1, 4, 3, 2, 5)
+        .reshape(E, Mp, Kp)[:, :H, :K]
+        .view(torch.float8_e4m3fn)
+        .float()
+    )
+    lut = _E2M1_LUT.to(w2.device)
+    gs = w2_gs.float().reshape(E, 1, 1)
+    best = torch.zeros((), device=w2.device, dtype=torch.float32)
+    step = 4
+    for e0 in range(0, E, step):
+        b = w2[e0 : e0 + step].view(torch.uint8)
+        nib = torch.stack((b & 0xF, b >> 4), dim=-1)
+        vals = lut[nib.reshape(-1).long()].view(-1, H, I)
+        scale = can[e0 : e0 + step].repeat_interleave(16, dim=-1) * gs[e0 : e0 + step]
+        norms = torch.linalg.vector_norm(vals * scale, dim=-1)
+        best = torch.maximum(best, norms.amax())
+        del b, nib, vals, scale, norms
+    return best.reshape(1).float()
+
+
 def _cs_tensor(
     I: int, w2: torch.Tensor, w2_sf: torch.Tensor, w2_gs: torch.Tensor
 ) -> torch.Tensor:
     key = (w2.data_ptr(), w2_sf.data_ptr(), w2_gs.data_ptr(), I)
     cs = _CS_CACHE.get(key)
     if cs is None:
-        E, H, I2 = w2.shape
-        K = I // 16
-        sf = w2_sf.view(torch.uint8)
-        Ep, Mp, Kp = sf.shape
-        # invert the 128x4 swizzle permute (self-inverse dim order)
-        can = (
-            sf.view(E, Mp // 128, Kp // 4, 32, 4, 4)
-            .permute(0, 1, 4, 3, 2, 5)
-            .reshape(E, Mp, Kp)[:, :H, :K]
-            .view(torch.float8_e4m3fn)
-            .float()
-        )
-        lut = _E2M1_LUT.to(w2.device)
-        gs = w2_gs.float().reshape(E, 1, 1)
-        best = torch.zeros((), device=w2.device, dtype=torch.float32)
-        step = 4
-        for e0 in range(0, E, step):
-            b = w2[e0 : e0 + step].view(torch.uint8)
-            nib = torch.stack((b & 0xF, b >> 4), dim=-1)
-            vals = lut[nib.reshape(-1).long()].view(-1, H, I)
-            scale = (
-                can[e0 : e0 + step].repeat_interleave(16, dim=-1) * gs[e0 : e0 + step]
-            )
-            norms = torch.linalg.vector_norm(vals * scale, dim=-1)
-            best = torch.maximum(best, norms.amax())
-            del b, nib, vals, scale, norms
-        cs = best.reshape(1).float()
+        cs = _compute_cs(I, w2, w2_sf, w2_gs)
         _CS_CACHE[key] = cs
     return cs
 
@@ -1602,6 +1610,7 @@ def run_moe_w4a4(
     a2_gs: torch.Tensor,
     out: torch.Tensor,
     workspace: Optional[list[torch.Tensor]] = None,
+    cs: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Routed-expert W4A4 MoE forward into ``out``.
 
@@ -1649,7 +1658,11 @@ def run_moe_w4a4(
     elif [tuple(t.shape) for t in workspace] != [s for s, _ in shapes]:
         raise ValueError("workspace was allocated for a different shape.")
     pt, pw, wk, mt, aux, hst, aq1, sf1, hb, aq2, sf2, si, an, acc, ctl = workspace
-    cs = _cs_tensor(I, w2, w2_sf, w2_gs)
+    # Precomputed bound (CSF layers: their scales are a routed-only arena,
+    # so the whole-payload pass must have happened at load).  Raw layers
+    # keep the pointer-keyed cache.
+    if cs is None:
+        cs = _cs_tensor(I, w2, w2_sf, w2_gs)
 
     args = (
         topk_ids.reshape(-1),

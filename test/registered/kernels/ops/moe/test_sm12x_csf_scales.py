@@ -289,6 +289,81 @@ class TestSm12xCsfScales(CustomTestCase):
             "stale arena rows changed W4A8 real-token outputs",
         )
 
+    def test_w4a4_csf_arm_bit_exact(self):
+        """W4A4 prefill arm: CSF arena scales + load-time bound == raw.
+
+        The arm's activation bound (_cs_tensor) would dequantize the whole
+        scale payload through the pointer-keyed cache -- impossible on a
+        routed-only arena -- so CSF layers carry a load-time scalar
+        (_compute_cs over the raw payload).  Experts never present in
+        ``ids`` keep NaN e4m3 (0x7F) arena bytes; real rows must be
+        bit-identical to the raw run (the kernel is bit-deterministic,
+        pinned by the same-input repeat).
+        """
+        from sglang.kernels.ops.moe.sm12x_nvfp4_w4a4v3_moe import (
+            _compute_cs,
+            run_moe_w4a4,
+        )
+        from sglang.srt.layers.moe.csf_nvfp4 import (
+            build_route_mask,
+            expand_csf_scales,
+            sf_scratch,
+        )
+
+        b13, sf13, b2, sf2 = self._bundles()
+        self.assertTrue(b13 and b2)
+        dev = "cuda"
+        e, H, I, TOPK = self.E, self.H, self.I, self.TOPK
+        g = torch.Generator(device=dev)
+        g.manual_seed(11)
+        w13 = torch.randint(0, 256, (e, 2 * I, H // 2), dtype=torch.uint8, device=dev)
+        w2 = torch.randint(0, 256, (e, H, I // 2), dtype=torch.uint8, device=dev)
+        gs13 = torch.rand(e, device=dev, generator=g).float()
+        gs2 = torch.rand(e, device=dev, generator=g).float()
+        a13 = torch.full((), 1.0, device=dev)
+        a2 = torch.full((), 1.0, device=dev)
+        T = 16
+        hs = torch.randn(T, H, dtype=torch.bfloat16, device=dev, generator=g)
+        # Experts e-4..e-1 are never routed: their arena slots stay stale.
+        ids = torch.randint(
+            0, e - 4, (T, TOPK), dtype=torch.int32, device=dev, generator=g
+        )
+        wts = torch.rand(T, TOPK, dtype=torch.float32, device=dev, generator=g)
+        o_raw = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+        o_rep = torch.empty_like(o_raw)
+        run_moe_w4a4(hs, ids, wts, w13, sf13, gs13, w2, sf2, gs2, a13, a2, o_raw)
+        run_moe_w4a4(hs, ids, wts, w13, sf13, gs13, w2, sf2, gs2, a13, a2, o_rep)
+        self.assertTrue(torch.equal(o_raw, o_rep), "W4A4 arm not bit-deterministic")
+        # The load-time hook computation, over the same raw payload the
+        # pointer-keyed launch-time path would see.
+        cs = _compute_cs(I, w2, sf2, gs2)
+        sc13 = sf_scratch(tuple(sf13.view(torch.uint8).shape), torch.device(dev))
+        sc2 = sf_scratch(tuple(sf2.view(torch.uint8).shape), torch.device(dev))
+        sc13.fill_(0x7F)  # stale/NaN scale bytes...
+        sc2.fill_(0x7F)
+        mask = build_route_mask(ids, e)
+        expand_csf_scales(b13, ids, sc13, mask)  # ...except routed experts
+        expand_csf_scales(b2, ids, sc2, mask)
+        o_csf = torch.empty_like(o_raw)
+        run_moe_w4a4(
+            hs,
+            ids,
+            wts,
+            w13,
+            sc13.view(torch.float8_e4m3fn),
+            gs13,
+            w2,
+            sc2.view(torch.float8_e4m3fn),
+            gs2,
+            a13,
+            a2,
+            o_csf,
+            cs=cs,
+        )
+        torch.cuda.synchronize()
+        self.assertTrue(bool(o_csf.isfinite().all()))
+        self.assertTrue(torch.equal(o_raw, o_csf), "CSF W4A4 arm diverged from raw")
+
     def test_rejects_uncompressible_payload(self):
         from sglang.srt.layers.moe.csf_nvfp4 import encode_swizzled_sf
 
