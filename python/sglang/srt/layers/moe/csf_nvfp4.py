@@ -34,11 +34,16 @@ Decoding byte ``(r, c)``: ``lut_inv[(base[r, c // 4] + nibble) & 0xFF]``
 with ``nibble = (delta[r, c // 2] >> (4 * (c & 1))) & 0xF``, overridden by
 the row's exception whose position matches ``(r, c)``.
 
-Consumers, all bit-exact against the raw payload (round-trip is asserted at
-encode time before the bundle is ever returned):
+Consumers, all bit-exact against the raw payload:
 
 * the sm12x W4A16 GEMM kernels decode scale pairs in-register from the
-  planes (``decode_args()``), no arena and no per-call launches;
+  planes (``decode_args()``), no arena and no per-call launches (covered
+  by the kernel-output bit-exactness test, not by the encode oracle);
+* ``expand_csf_scales`` decodes routed experts into a persistent swizzled
+  arena -- used by the W4A4/W4A8 prefill arms and the persistent-kernel
+  escape hatch, which read scales tile-wise from the raw layout.  The
+  encode-time round-trip oracle below verifies THIS decoder before the
+  bundle is ever returned.
 * ``expand_csf_scales`` decodes routed experts into a persistent swizzled
   arena -- used by the W4A4/W4A8 prefill arms and the persistent-kernel
   escape hatch, which read scales tile-wise from the raw layout.
@@ -92,6 +97,10 @@ class CsfScaleBundle:
     cols: int
     ratio: float
     n_exc: int  # live exception count (exceptions.numel() may pad to >= 1)
+    # Encode-time per-row exception cap the kernel scans must match; the
+    # sm12x kernels assert their CSF_MAX_ROW_EXC against it (the kernel
+    # module cannot import srt to read MAX_ROW_EXC directly).
+    max_row_exc: int = MAX_ROW_EXC
 
     @property
     def compressed_bytes(self) -> int:
@@ -150,9 +159,9 @@ def encode_swizzled_sf(sf: torch.Tensor) -> CsfScaleBundle | None:
     # returns the first maximum).
     sv = torch.sort(remapped, dim=-1).values
     cov = (
-        (remapped.unsqueeze(-1) >= sv.unsqueeze(-1))
-        & (remapped.unsqueeze(-1) <= sv.unsqueeze(-1) + _WINDOW)
-    ).sum(-2)  # [e, rows, g4, 4]: coverage if base = sv[..., i]
+        (remapped.unsqueeze(-1) >= sv.unsqueeze(-2))
+        & (remapped.unsqueeze(-1) <= sv.unsqueeze(-2) + _WINDOW)
+    ).sum(-2)  # [members, candidates] grid summed over members -> [e, rows, g4, 4]
     base = sv.gather(-1, cov.argmax(-1, keepdim=True)).squeeze(-1)  # int16
     exc_mask = (remapped < base.unsqueeze(-1)) | (
         remapped > (base + _WINDOW).unsqueeze(-1)
@@ -321,10 +330,12 @@ def _expand_exceptions_kernel(
         r = pid_s * _SLAB + rr
         end = tl.load(rexc_ptr + pid_e * rows + r)
         # a row's exceptions end at its own offset and start at the previous
-        # row's flat entry (crossing the expert seam); expert 0 row 0 starts
-        # at 0 and never loads index -1.
+        # row's flat entry (crossing the expert seam).  tl.where selects
+        # between already-evaluated operands -- the load itself is not
+        # predicated -- so clamp the ADDRESS, not just the result, to keep
+        # expert 0 row 0 from reading four bytes before row_exc.
         flat = pid_e * rows + r
-        start = tl.where(flat > 0, tl.load(rexc_ptr + flat - 1), 0)
+        start = tl.where(flat > 0, tl.load(rexc_ptr + tl.maximum(flat - 1, 0)), 0)
         for u in tl.static_range(_MAXEXC):
             if u < end - start:
                 ex = tl.load(exc_ptr + start + u)
@@ -356,10 +367,12 @@ def _expand_exceptions_by_ids_kernel(
         r = pid_s * _SLAB + rr
         end = tl.load(rexc_ptr + pid_e * rows + r)
         # a row's exceptions end at its own offset and start at the previous
-        # row's flat entry (crossing the expert seam); expert 0 row 0 starts
-        # at 0 and never loads index -1.
+        # row's flat entry (crossing the expert seam).  tl.where selects
+        # between already-evaluated operands -- the load itself is not
+        # predicated -- so clamp the ADDRESS, not just the result, to keep
+        # expert 0 row 0 from reading four bytes before row_exc.
         flat = pid_e * rows + r
-        start = tl.where(flat > 0, tl.load(rexc_ptr + flat - 1), 0)
+        start = tl.where(flat > 0, tl.load(rexc_ptr + tl.maximum(flat - 1, 0)), 0)
         for u in tl.static_range(_MAXEXC):
             if u < end - start:
                 ex = tl.load(exc_ptr + start + u)

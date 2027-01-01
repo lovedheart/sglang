@@ -315,24 +315,19 @@ def _csf_pair(
     v0 = cutlass.Int32(gL[(b + (d & cutlass.Int32(15))) & 255])
     v1 = cutlass.Int32(gL[(b + (d >> cutlass.Int32(4))) & 255])
     rrp = rrb + z // cutlass.Int32(cp)
-    rcnt = gR[rrp]
-    # Global inclusive-cumsum CSR: the row's END offset already tells
-    # whether it has exceptions; the START load rides that rare branch.
-    if rcnt > cutlass.Int32(0):
-        r0 = cutlass.select_(rrp > 0, gR[cutlass.max(rrp - 1, 0)], cutlass.Int32(0))
-        rc = rcnt - r0
-        if rc > cutlass.Int32(0):
-            for u in cutlass.range_constexpr(CSF_MAX_ROW_EXC):
-                if cutlass.Int32(u) < rc:
-                    ex = gE[cutlass.min(r0 + cutlass.Int32(u), eclip)]
-                    pos = ex & cutlass.Int32(0xFFFFFF)  # pos-low / code-high
-                    vb = cutlass.Int32(
-                        gL[(ex >> cutlass.Int32(24)) & 255]
-                    )  # inverse LUT
-                    if pos == z:
-                        v0 = vb
-                    if pos == z + cutlass.Int32(1):
-                        v1 = vb
+    # select_ evaluates both arms; the clamp keeps rrp - 1 in bounds.
+    r0 = cutlass.select_(rrp > 0, gR[cutlass.max(rrp - 1, 0)], cutlass.Int32(0))
+    rc = gR[rrp] - r0  # the row's own count, not the cumsum end offset
+    if rc > cutlass.Int32(0):  # the rare rows that carry exceptions
+        for u in cutlass.range_constexpr(CSF_MAX_ROW_EXC):
+            if cutlass.Int32(u) < rc:
+                ex = gE[cutlass.min(r0 + cutlass.Int32(u), eclip)]
+                pos = ex & cutlass.Int32(0xFFFFFF)  # pos-low / code-high
+                vb = cutlass.Int32(gL[(ex >> cutlass.Int32(24)) & 255])  # inverse LUT
+                if pos == z:
+                    v0 = vb
+                if pos == z + cutlass.Int32(1):
+                    v1 = vb
     f0 = cutlass.Uint8(v0 & 255).bitcast(cutlass.Float8E4M3FN).to(cutlass.Float32)
     f1 = cutlass.Uint8(v1 & 255).bitcast(cutlass.Float8E4M3FN).to(cutlass.Float32)
     return f0, f1
@@ -2105,6 +2100,11 @@ def run_moe_w4a16(
             raise ValueError("csf13 does not match the w13 scale geometry.")
         if (csf2.rows, csf2.cols) != (w2_sf.shape[1], w2_sf.shape[2]):
             raise ValueError("csf2 does not match the w2 scale geometry.")
+        if max(csf13.max_row_exc, csf2.max_row_exc) > CSF_MAX_ROW_EXC:
+            raise ValueError(
+                "CSF bundles carry more exceptions per row than the in-GEMM "
+                f"scan covers ({CSF_MAX_ROW_EXC}); decode would be lossy."
+            )
     entry = _entry(T, H, I, N13, E, TOPK, dev, csf=csf)
     persistent, consts, sizes, compiled = entry
     if compiled is None and torch.cuda.is_current_stream_capturing():

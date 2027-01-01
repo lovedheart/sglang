@@ -4263,8 +4263,8 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
                 from sglang.srt.layers.moe.csf_nvfp4 import sf_scratch
 
                 dev = layer.w13_weight.device
-                w13_sf = sf_scratch((csf13.fixed.shape[0], csf13.rows, csf13.cols), dev)
-                w2_sf = sf_scratch((csf2.fixed.shape[0], csf2.rows, csf2.cols), dev)
+                w13_sf = sf_scratch((csf13.base.shape[0], csf13.rows, csf13.cols), dev)
+                w2_sf = sf_scratch((csf2.base.shape[0], csf2.rows, csf2.cols), dev)
             else:
                 csf13 = csf2 = None
                 w13_sf = layer.w13_weight_scale.data
