@@ -307,8 +307,9 @@ def _csf_pair(
     ``row_exc`` by rows of the [rows, cols] byte view, NOT by logical
     weight row), whose global inclusive-cumsum range holds at most
     ``CSF_MAX_ROW_EXC`` entries (encode guard), scanned arithmetically and
-    position-gated against ``z``.  ``eclip`` clamps probes into the
-    sentinel-padded exception array, so an empty range is safe.
+    position-gated against ``z``.  ``eclip = max(last_end - 1, 0)`` keeps
+    every probe below the live exception count, and a row with ``rc == 0``
+    skips the scan before it loads anything.
     """
     b = cutlass.Int32(gB[rb + cutlass.Int64(z >> cutlass.Int32(2))])
     d = cutlass.Int32(gD[rd + cutlass.Int64(z >> cutlass.Int32(1))])

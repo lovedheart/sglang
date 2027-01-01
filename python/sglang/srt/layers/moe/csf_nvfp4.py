@@ -26,10 +26,11 @@ Format contract (CUDA tensors, immutable after ``encode_swizzled_sf``):
   exhaustive by construction).
 * ``exceptions`` uint32 ``[cap >= 1]`` -- ``(remapped_code << 24) |
   flat_position``, ``flat_position = row * CP + col`` (capacity ``cap`` is
-  ``n_exc + 1`` rounded up to a power of two so the sm12x GEMMs, whose
-  tvm-ffi signature binds the array length statically, share one compiled
-  kernel across layers; the entry at ``n_exc`` is an in-bounds sentinel and
-  past it is inert padding).  A code ``>= 128`` sets int32 bit 31, so the
+  the smallest power of two strictly above ``n_exc``, so the sm12x GEMMs --
+  whose tvm-ffi signature binds the array length statically -- share one
+  compiled kernel across layers; every entry at or past ``n_exc`` is inert
+  padding no decoder reaches, and ``cap >= n_exc + 1`` keeps the tensor
+  non-empty).  A code ``>= 128`` sets int32 bit 31, so the
   int32 view goes negative -- extraction masks after shifting
   (``(x >> 24) & 0xFF`` recovers the code, ``x & 0xFFFFFF`` the position);
   the original byte is ``lut_inv[remapped_code]``.
@@ -94,12 +95,13 @@ class CsfScaleBundle:
     base: torch.Tensor  # uint8 [E, rows, CP // 4]
     delta: torch.Tensor  # uint8 [E, rows, CP // 2]
     row_exc: torch.Tensor  # int32 [E, rows] global inclusive CSR end-offsets
-    exceptions: torch.Tensor  # uint32 [N >= 1], may be all-unused
+    exceptions: torch.Tensor  # uint32 [cap] bucket; only [:n_exc] is live
     lut_inv: torch.Tensor  # uint8 [256]
     rows: int
     cols: int
     ratio: float
-    n_exc: int  # live exception count (exceptions.numel() may pad to >= 1)
+    n_exc: int  # LIVE exception count; exceptions.numel() is the larger
+    # bucket (the sm12x compile key keys on numel, storage on n_exc).
     # Encode-time per-row exception cap the kernel scans must match; the
     # sm12x kernels assert their CSF_MAX_ROW_EXC against it (the kernel
     # module cannot import srt to read MAX_ROW_EXC directly).
@@ -194,9 +196,9 @@ def encode_swizzled_sf(sf: torch.Tensor) -> CsfScaleBundle | None:
     # earlier row) is its START, so expert seams work without a separate
     # base and the last entry of the whole tensor is the live count.  The
     # slab kernels scan rows within one expert; row_exc stays [e, rows] so
-    # no read crosses into another tensor.  ``exceptions`` carries one
-    # in-bounds sentinel slot so the in-GEMM decoder's clamped probe at
-    # rc == 0 is safe.  nonzero() on a row-major mask is position-ascending.
+    # no read crosses into another tensor.  Every decoder stops at its row's
+    # END offset, so nothing reads at or past index ``n_exc``.  nonzero() on
+    # a row-major mask is position-ascending.
     nz = flat_mask.nonzero()  # [N, 2]: (expert, flat)
     n_exc = nz.shape[0]
     # ``remapped_code << 24 | flat_position`` (code in the top byte, position
@@ -205,16 +207,16 @@ def encode_swizzled_sf(sf: torch.Tensor) -> CsfScaleBundle | None:
     # extraction masks after shifting ((x >> 24) & 0xFF kills the sign
     # extension; positions < 2**24 never touch the sign bit).
     #
-    # Length is rounded up to a power-of-two bucket so the sm12x GEMMs can
-    # share one compiled kernel across every layer of a projection geometry:
-    # tvm-ffi binds gEX.shape[0] statically, but n_exc is per-layer, so a raw
-    # n_exc+1 length would force a recompile per layer (48+ per token bucket).
-    # The in-kernel CSR walk only reads entries below ``n_exc`` (its probe is
-    # clamped by ``eclip = row_exc.flat[-1] - 1``), so capacity past the live
-    # count -- including the +1 sentinel -- is never dereferenced; padding is
-    # inert storage.  Buckets add <= 2x on a per-layer array of a few hundred
-    # KB, far below the raw SF bytes CSF frees.
-    cap = 1 if n_exc == 0 else 1 << (n_exc + 1).bit_length()
+    # Capacity is the smallest power of two strictly above n_exc (a bucket,
+    # not an exact fit) so the sm12x GEMMs share one compiled kernel across
+    # every layer of a projection geometry: tvm-ffi binds gEX.shape[0]
+    # statically while n_exc is per-layer, so raw per-layer lengths made the
+    # second layer's call abort the tvm-ffi shape check.  Every decoder
+    # stops at its row's END offset, so entries at or past n_exc are never
+    # dereferenced and the slack is inert storage costing < 2x on a
+    # per-layer array of a few hundred KB -- far below the raw SF bytes CSF
+    # frees.
+    cap = 1 << n_exc.bit_length()
     exceptions = torch.zeros(cap, dtype=torch.uint32, device=device)
     if n_exc:
         packed = torch.bitwise_or(
