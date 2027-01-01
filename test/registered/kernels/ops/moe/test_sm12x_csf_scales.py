@@ -496,6 +496,115 @@ class TestSm12xCsfScales(CustomTestCase):
                 torch.equal(o_raw, o_gemm), f"in-GEMM CSF decode diverged at T={T}"
             )
 
+    def test_cross_layer_exception_bucket_reuse(self):
+        from sglang.kernels.ops.moe.sm12x_nvfp4_w4a16_moe import (
+            allocate_workspace,
+            run_moe_w4a16,
+        )
+
+        # The in-GEMM kernel is compiled once per (T, geometry, csf) and
+        # reused across MoE layers, but tvm-ffi binds gEX.shape[0] statically
+        # while each layer's exception count differs.  Two layers with the
+        # same geometry and *different* exception buckets must both decode
+        # bit-exact through the shared kernel -- a per-layer frozen length
+        # would raise "Mismatched gEX13.shape[0]" on the second call.  This
+        # mirrors the live 48-layer crash, which a single-bundle test cannot
+        # see.
+        dev = "cuda"
+        e, H, I, TOPK = self.E, self.H, self.I, self.TOPK
+        n13 = 2 * I
+        torch.manual_seed(3)
+        w13 = torch.randint(0, 256, (e, n13, H // 2), dtype=torch.uint8, device=dev)
+        w2 = torch.randint(0, 256, (e, H, I // 2), dtype=torch.uint8, device=dev)
+        gs = torch.rand(e, 2, device=dev)
+        gs13 = gs[:, 0].float().contiguous()
+        gs2 = gs[:, 1].float().contiguous()
+
+        from sglang.srt.layers.moe.csf_nvfp4 import encode_swizzled_sf
+
+        b13a = encode_swizzled_sf(
+            _swizzled_sf(e, n13, H // 16, dev, 3).view(torch.uint8)
+        )  # no exceptions -> bucket 1
+        b13b = encode_swizzled_sf(
+            _swizzled_sf_with_exceptions(e, n13, H // 16, dev, 3, every=4).view(
+                torch.uint8
+            )
+        )  # dense exceptions -> large bucket
+        self.assertIsNotNone(b13a)
+        self.assertIsNotNone(b13b)
+        self.assertNotEqual(
+            b13a.exceptions.numel(),
+            b13b.exceptions.numel(),
+            "payloads must land in different exception buckets",
+        )
+        b2a = encode_swizzled_sf(_swizzled_sf(e, H, I // 16, dev, 4).view(torch.uint8))
+        b2b = encode_swizzled_sf(
+            _swizzled_sf_with_exceptions(e, H, I // 16, dev, 4, every=4).view(
+                torch.uint8
+            )
+        )
+
+        g = torch.Generator(device=dev)
+        g.manual_seed(500)
+        T = 1
+        hs = torch.randn(T, H, dtype=torch.bfloat16, device=dev, generator=g)
+        ids = torch.randint(0, e, (T, TOPK), dtype=torch.int32, device=dev, generator=g)
+        wts = torch.rand(T, TOPK, dtype=torch.float32, device=dev, generator=g)
+        ws = allocate_workspace(T, H, I, e, TOPK, True, dev)
+        o_raw = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+
+        # "Layer A": the sparse payload compiles the shared kernel first.
+        sf13a = _swizzled_sf(e, n13, H // 16, dev, 3)
+        sf2a = _swizzled_sf(e, H, I // 16, dev, 4)
+        run_moe_w4a16(
+            hs, ids, wts, w13, sf13a, gs13, w2, sf2a, gs2, o_raw, workspace=ws
+        )
+        poison13 = torch.full((e, n13, H // 16), 0x7F, dtype=torch.uint8, device=dev)
+        poison2 = torch.full((e, H, I // 16), 0x7F, dtype=torch.uint8, device=dev)
+        o_a = torch.empty_like(o_raw)
+        run_moe_w4a16(
+            hs,
+            ids,
+            wts,
+            w13,
+            poison13.view(torch.float8_e4m3fn),
+            gs13,
+            w2,
+            poison2.view(torch.float8_e4m3fn),
+            gs2,
+            o_a,
+            workspace=ws,
+            csf13=b13a,
+            csf2=b2a,
+        )
+        # "Layer B": the dense payload reuses the compiled kernel with a
+        # different gEX length; pre-fix this raises on the shape check.
+        o_b = torch.empty_like(o_raw)
+        sf13b = _swizzled_sf_with_exceptions(e, n13, H // 16, dev, 3, every=4)
+        sf2b = _swizzled_sf_with_exceptions(e, H, I // 16, dev, 4, every=4)
+        run_moe_w4a16(
+            hs, ids, wts, w13, sf13b, gs13, w2, sf2b, gs2, o_b, workspace=ws
+        )  # raw oracle for the dense layer
+        o_bg = torch.empty_like(o_raw)
+        run_moe_w4a16(
+            hs,
+            ids,
+            wts,
+            w13,
+            poison13.view(torch.float8_e4m3fn),
+            gs13,
+            w2,
+            poison2.view(torch.float8_e4m3fn),
+            gs2,
+            o_bg,
+            workspace=ws,
+            csf13=b13b,
+            csf2=b2b,
+        )
+        torch.cuda.synchronize()
+        self.assertTrue(torch.equal(o_raw, o_a), "sparse layer diverged")
+        self.assertTrue(torch.equal(o_b, o_bg), "dense layer diverged after reuse")
+
 
 if __name__ == "__main__":
     unittest.main()

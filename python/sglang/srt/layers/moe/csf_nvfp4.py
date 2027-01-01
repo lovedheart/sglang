@@ -24,10 +24,15 @@ Format contract (CUDA tensors, immutable after ``encode_swizzled_sf``):
   final entry is the live count), at most ``MAX_ROW_EXC`` entries sorted by
   column (encode rejects rows above the cap so the in-kernel scan is
   exhaustive by construction).
-* ``exceptions`` uint32 ``[N >= 1]`` -- ``(remapped_code << 24) |
-  flat_position``, ``flat_position = row * CP + col`` (both fields fit a
-  positive int32, so kernels read the tensor through an int32 view); the
-  original byte is ``lut_inv[remapped_code]``.
+* ``exceptions`` uint32 ``[cap >= 1]`` -- ``(remapped_code << 24) |
+  flat_position``, ``flat_position = row * CP + col`` (capacity ``cap`` is
+  ``n_exc + 1`` rounded up to a power of two so the sm12x GEMMs, whose
+  tvm-ffi signature binds the array length statically, share one compiled
+  kernel across layers; the entry at ``n_exc`` is an in-bounds sentinel and
+  past it is inert padding).  A code ``>= 128`` sets int32 bit 31, so the
+  int32 view goes negative -- extraction masks after shifting
+  (``(x >> 24) & 0xFF`` recovers the code, ``x & 0xFFFFFF`` the position);
+  the original byte is ``lut_inv[remapped_code]``.
 * ``lut_inv`` uint8 ``[256]`` -- inverse of the value LUT.
 
 Decoding byte ``(r, c)``: ``lut_inv[(base[r, c // 4] + nibble) & 0xFF]``
@@ -199,7 +204,18 @@ def encode_swizzled_sf(sf: torch.Tensor) -> CsfScaleBundle | None:
     # CUDA).  The int32 view goes negative once the code hits bit 31, so
     # extraction masks after shifting ((x >> 24) & 0xFF kills the sign
     # extension; positions < 2**24 never touch the sign bit).
-    exceptions = torch.zeros(n_exc + 1, dtype=torch.uint32, device=device)
+    #
+    # Length is rounded up to a power-of-two bucket so the sm12x GEMMs can
+    # share one compiled kernel across every layer of a projection geometry:
+    # tvm-ffi binds gEX.shape[0] statically, but n_exc is per-layer, so a raw
+    # n_exc+1 length would force a recompile per layer (48+ per token bucket).
+    # The in-kernel CSR walk only reads entries below ``n_exc`` (its probe is
+    # clamped by ``eclip = row_exc.flat[-1] - 1``), so capacity past the live
+    # count -- including the +1 sentinel -- is never dereferenced; padding is
+    # inert storage.  Buckets add <= 2x on a per-layer array of a few hundred
+    # KB, far below the raw SF bytes CSF frees.
+    cap = 1 if n_exc == 0 else 1 << (n_exc + 1).bit_length()
+    exceptions = torch.zeros(cap, dtype=torch.uint32, device=device)
     if n_exc:
         packed = torch.bitwise_or(
             torch.bitwise_left_shift(

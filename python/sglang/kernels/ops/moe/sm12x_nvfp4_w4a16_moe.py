@@ -1974,12 +1974,17 @@ def _scale_shape(E: int, rows: int, k: int) -> tuple[int, int, int]:
     return (E, (rows + 127) // 128 * 128, ((k // 16) + 3) // 4 * 4)
 
 
-def _entry(T, H, I, N13, E, TOPK, dev, csf=False):
+def _entry(T, H, I, N13, E, TOPK, dev, csf=False, exlen13=0, exlen2=0):
     sf13 = _scale_shape(E, N13, H)
     sf2 = _scale_shape(E, H, I)
     # CSF changes the compiled specialization (extra kernel arguments and a
-    # different scale-decode path), so it is part of the cache key.
-    key = (dev, T, H, I, N13, E, TOPK, csf)
+    # different scale-decode path), so it is part of the cache key.  The two
+    # exception-array lengths come along too: tvm-ffi binds gEX13/gEX2.shape
+    # [0] statically and n_exc is per-layer, so the csf_nvfp4 encoder pads
+    # each bundle to a power-of-two bucket -- layers of the same bucket share
+    # this entry, a new bucket compiles its own rather than tripping the
+    # tvm-ffi shape check on a reused kernel.
+    key = (dev, T, H, I, N13, E, TOPK, csf, exlen13, exlen2)
     entry = _COMPILED.get(key)
     if entry is None:
         from sglang.srt.environ import envs
@@ -2105,7 +2110,18 @@ def run_moe_w4a16(
                 "CSF bundles carry more exceptions per row than the in-GEMM "
                 f"scan covers ({CSF_MAX_ROW_EXC}); decode would be lossy."
             )
-    entry = _entry(T, H, I, N13, E, TOPK, dev, csf=csf)
+    entry = _entry(
+        T,
+        H,
+        I,
+        N13,
+        E,
+        TOPK,
+        dev,
+        csf=csf,
+        exlen13=csf13.exceptions.numel() if csf else 0,
+        exlen2=csf2.exceptions.numel() if csf else 0,
+    )
     persistent, consts, sizes, compiled = entry
     if compiled is None and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
