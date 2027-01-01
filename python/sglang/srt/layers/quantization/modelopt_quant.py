@@ -3615,13 +3615,16 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
 
         if envs.SGLANG_SM12X_CSF.get():
             if layer.is_draft or _is_draft_moe_prefix(layer.layer_name):
-                # Draft (MTP/NEXTN) MoE layers keep raw scales: the SF
-                # payload is one layer (savings are per-layer) while every
-                # verify step pays the expand launches on top of the draft
-                # kernel.  ``is_draft`` is the model-wide signal (set on the
-                # FusedMoE layer at construction) and covers drafts whose
-                # decoder has no ``mtp.`` prefix (e.g. deepseek_nextn names
-                # its decoder ``decoder``); the prefix detector covers the
+                # Draft (MTP/NEXTN) MoE layers keep raw scales by policy:
+                # the SF payload is a single layer (savings are tens of MB
+                # at real geometry).  In-GEMM CSF decode removed the old
+                # expand-launch tax that originally forced this, so the
+                # choice -- not a perf requirement -- keeps the draft on
+                # the raw path it was verified on.  ``is_draft`` is the
+                # model-wide signal (set on the FusedMoE layer at
+                # construction) and covers drafts whose decoder has no
+                # ``mtp.`` prefix (e.g. deepseek_nextn names its decoder
+                # ``decoder``); the prefix detector covers the
                 # ``mtp.``-named subtrees (qwen3_5/qwen4exp MTP).
                 logger.info(
                     "sm12x CSF: draft layer %s keeps raw block scales",
