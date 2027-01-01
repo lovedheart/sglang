@@ -540,29 +540,6 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
     t, h = hidden.shape
     if quant_info.mxfp6_w13 is not None:
         return _run_sm12x_mxfp6(hidden, topk_ids, topk_weights, quant_info)
-    if quant_info.csf13 is not None:
-        # CSF weight storage: restore this layer's routed-expert scales into
-        # the shared swizzled scratch before any arm reads w13_sf / w2_sf.
-        # Capture-safe (device-only reads), so decode graphs replay it.
-        # The route mask depends only on topk_ids + expert count, identical
-        # for both projections -- build once per launch, not per bundle, and
-        # only when the masked per-expert grid beats expanding per routed
-        # slot (decode batches take the routed-slot path inside
-        # expand_csf_scales instead; see csf_nvfp4._use_direct_ids).
-        from sglang.srt.layers.moe.csf_nvfp4 import (
-            _use_direct_ids,
-            build_route_mask,
-            expand_csf_scales,
-        )
-
-        n_experts = quant_info.w13_sf.shape[0]
-        mask = (
-            None
-            if _use_direct_ids(topk_ids.view(-1), n_experts)
-            else build_route_mask(topk_ids, n_experts)
-        )
-        expand_csf_scales(quant_info.csf13, topk_ids, quant_info.w13_sf, mask)
-        expand_csf_scales(quant_info.csf2, topk_ids, quant_info.w2_sf, mask)
     e, n13, _ = quant_info.w13.shape
     i = quant_info.w2.shape[2] * 2
     topk = topk_ids.shape[1]
@@ -595,6 +572,40 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
         and h % 256 == 0
         and n13 == 2 * i  # SwiGLU gate|up layout
     )
+    # Only the W4A16 arm can read CSF scales in-register (its GEMMs decode the
+    # base/delta/exception planes per scale pair), which removes the whole
+    # expansion preamble; every other arm needs the arena materialized.  The
+    # persistent escape hatch (k_fused, BM == 1 only) reads the arena too, so
+    # when enabled it keeps the preamble rather than losing the hatch.
+    csf_in_gemm = (
+        quant_info.csf13 is not None
+        and not use_w4a4
+        and not use_w4a8
+        and not envs.SGLANG_SM12X_W4A16_PERSISTENT.get()
+    )
+    if quant_info.csf13 is not None and not csf_in_gemm:
+        # CSF weight storage: restore this layer's routed-expert scales into
+        # the shared swizzled scratch before any arm reads w13_sf / w2_sf.
+        # Capture-safe (device-only reads), so decode graphs replay it.
+        # The route mask depends only on topk_ids + expert count, identical
+        # for both projections -- build once per launch, not per bundle, and
+        # only when the masked per-expert grid beats expanding per routed
+        # slot (decode batches take the routed-slot path inside
+        # expand_csf_scales instead; see csf_nvfp4._use_direct_ids).
+        from sglang.srt.layers.moe.csf_nvfp4 import (
+            _use_direct_ids,
+            build_route_mask,
+            expand_csf_scales,
+        )
+
+        n_experts = quant_info.w13_sf.shape[0]
+        mask = (
+            None
+            if _use_direct_ids(topk_ids.view(-1), n_experts)
+            else build_route_mask(topk_ids, n_experts)
+        )
+        expand_csf_scales(quant_info.csf13, topk_ids, quant_info.w13_sf, mask)
+        expand_csf_scales(quant_info.csf2, topk_ids, quant_info.w2_sf, mask)
     if use_w4a8:
         from sglang.kernels.ops.moe.sm12x_nvfp4_w4a8_moe import run_moe_w4a8
 
@@ -681,5 +692,7 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
             quant_info.w2_gs,
             out,
             workspace=workspace,
+            csf13=quant_info.csf13 if csf_in_gemm else None,
+            csf2=quant_info.csf2 if csf_in_gemm else None,
         )
     return StandardCombineInput(hidden_states=out[:t])

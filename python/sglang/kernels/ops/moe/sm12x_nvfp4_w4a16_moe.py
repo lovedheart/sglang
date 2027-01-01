@@ -278,6 +278,66 @@ def _shifts(tpr):
     return [1 << i for i in range(tpr.bit_length() - 1)]
 
 
+# Mirrors of the g4 CSF format constants in
+# ``sglang.srt.layers.moe.csf_nvfp4`` (the kernel must not import srt).
+CSF_MAX_ROW_EXC = 16
+
+
+@cute.jit
+def _csf_pair(
+    gB,
+    gD,
+    gR,
+    gE,
+    gL,
+    rb: cutlass.Int64,
+    rd: cutlass.Int64,
+    rrb: cutlass.Int32,
+    eclip: cutlass.Int32,
+    z: cutlass.Int32,
+    cp: cutlass.Constexpr,
+):
+    """Decode the CSF scale pair occupying swizzled bytes ``[z, z + 1]``.
+
+    ``z`` is the flat byte offset, within the CTA's expert plane, of the
+    pair's low byte -- exactly the address the raw path fetches with its
+    ``sfv`` u16 load -- so both planes index off it directly: base group
+    ``z >> 2``, delta nibble pair ``z >> 1`` (low nibble = even byte).  The
+    CSR row is the swizzled flat byte-row ``z // cp`` (the encoder keys
+    ``row_exc`` by rows of the [rows, cols] byte view, NOT by logical
+    weight row), whose global inclusive-cumsum range holds at most
+    ``CSF_MAX_ROW_EXC`` entries (encode guard), scanned arithmetically and
+    position-gated against ``z``.  ``eclip`` clamps probes into the
+    sentinel-padded exception array, so an empty range is safe.
+    """
+    b = cutlass.Int32(gB[rb + cutlass.Int64(z >> cutlass.Int32(2))])
+    d = cutlass.Int32(gD[rd + cutlass.Int64(z >> cutlass.Int32(1))])
+    v0 = cutlass.Int32(gL[(b + (d & cutlass.Int32(15))) & 255])
+    v1 = cutlass.Int32(gL[(b + (d >> cutlass.Int32(4))) & 255])
+    rrp = rrb + z // cutlass.Int32(cp)
+    rcnt = gR[rrp]
+    # Global inclusive-cumsum CSR: the row's END offset already tells
+    # whether it has exceptions; the START load rides that rare branch.
+    if rcnt > cutlass.Int32(0):
+        r0 = cutlass.select_(rrp > 0, gR[cutlass.max(rrp - 1, 0)], cutlass.Int32(0))
+        rc = rcnt - r0
+        if rc > cutlass.Int32(0):
+            for u in cutlass.range_constexpr(CSF_MAX_ROW_EXC):
+                if cutlass.Int32(u) < rc:
+                    ex = gE[cutlass.min(r0 + cutlass.Int32(u), eclip)]
+                    pos = ex & cutlass.Int32(0xFFFFFF)  # pos-low / code-high
+                    vb = cutlass.Int32(
+                        gL[(ex >> cutlass.Int32(24)) & 255]
+                    )  # inverse LUT
+                    if pos == z:
+                        v0 = vb
+                    if pos == z + cutlass.Int32(1):
+                        v1 = vb
+    f0 = cutlass.Uint8(v0 & 255).bitcast(cutlass.Float8E4M3FN).to(cutlass.Float32)
+    f1 = cutlass.Uint8(v1 & 255).bitcast(cutlass.Float8E4M3FN).to(cutlass.Float32)
+    return f0, f1
+
+
 def _live_expert(e, E):
     # a routing slot whose id is outside [0, E) (padding / non-local slot) reads expert 0
     # under a zero router weight, so tile schedules and completion counters are unchanged
@@ -315,7 +375,14 @@ def k_gemm1(
     TOPK: cutlass.Constexpr,
     E: cutlass.Constexpr,
     S: cutlass.Constexpr,
+    gB,
+    gD,
+    gR,
+    gE,
+    gL,
     DOTC: cutlass.Constexpr = 0,
+    CSF: cutlass.Constexpr = 0,
+    ROWSF: cutlass.Constexpr = 0,
 ):
     tid, _, _ = cute.arch.thread_idx()
     by, bx, bz = cute.arch.block_idx()
@@ -388,6 +455,16 @@ def k_gemm1(
         )
         sfg = (_sf_row_base(nsafe, CP) + (kh // 2) * 512 + (kh % 2) * 2) // 2
         xoff = kh * 40
+        if cutlass.const_expr(CSF):
+            # CSF planes replace the swizzled payload: expert-plane base /
+            # delta / CSR-row origins plus this thread's fixed row-swizzle
+            # byte offset; _csf_pair derives every index from the full byte
+            # address, which also selects the CSR row (z // cp).
+            rb1 = cutlass.Int64(e) * cutlass.Int64(ROWSF) * cutlass.Int64(CP // 4)
+            rd1 = cutlass.Int64(e) * cutlass.Int64(ROWSF) * cutlass.Int64(CP // 2)
+            rrb1 = cutlass.Int32(e) * ROWSF
+            zb1 = cutlass.Int32(_sf_row_base(nsafe, CP))
+            eclip = cutlass.max(gR[E * ROWSF - 1] - 1, 0)
 
         NST = KT // STEP
         rws = [
@@ -412,7 +489,28 @@ def k_gemm1(
             # barrier so they stay in flight while the activation tile is staged.
             for st in cutlass.range_constexpr(NST):
                 cute.copy(WATOM, gWg[(None, (kb + st) * TPR + kh)], rws[st])
-            sfv = [gSF16[sfg + (kb + st) * SFST] for st in range(NST)]
+            if cutlass.const_expr(CSF):
+                # Decoded here (not in the compute loop) so the planes'
+                # dependent load chains ride the same issue window as the
+                # weight fetches instead of stalling the mma pipeline.
+                sf_pairs = [
+                    _csf_pair(
+                        gB,
+                        gD,
+                        gR,
+                        gE,
+                        gL,
+                        rb1,
+                        rd1,
+                        rrb1,
+                        eclip,
+                        zb1 + (kgc // 2) * 512 + (kgc % 2) * 2,
+                        CP,
+                    )
+                    for kgc in [kh + (kb + st) * TPR for st in range(NST)]
+                ]
+            else:
+                sfv = [gSF16[sfg + (kb + st) * SFST] for st in range(NST)]
             cute.arch.barrier()
             for p in cutlass.range_constexpr(NPASS):
                 f = p * (TPB * 8) + tid * 8
@@ -430,7 +528,10 @@ def k_gemm1(
             cute.arch.barrier()
 
             for st in cutlass.range_constexpr(NST):
-                sh = _sfsplit(sfv[st])
+                if cutlass.const_expr(CSF):
+                    sh = sf_pairs[st]
+                else:
+                    sh = _sfsplit(sfv[st])
                 for j in cutlass.range_constexpr(2):
                     _decode16(rw4s[st], j, wf)
                     # CTA-uniform guard: skip the padding rows of an expert's last m-block.
@@ -555,7 +656,14 @@ def k_gemm2(
     AFUSE: cutlass.Constexpr,
     SWIG2: cutlass.Constexpr,
     N13: cutlass.Constexpr,
+    gB,
+    gD,
+    gR,
+    gE,
+    gL,
     DOTC: cutlass.Constexpr = 0,
+    CSF: cutlass.Constexpr = 0,
+    ROWSF: cutlass.Constexpr = 0,
 ):
     tid, _, _ = cute.arch.thread_idx()
     by, bx, bz = cute.arch.block_idx()
@@ -625,6 +733,13 @@ def k_gemm2(
         )
         sfg2 = (_sf_row_base(nsafe, CP) + (kh // 2) * 512 + (kh % 2) * 2) // 2
         xoff = kh * 40
+        if cutlass.const_expr(CSF):
+            # CSF planes replace the swizzled payload (see k_gemm1).
+            rb2 = cutlass.Int64(e) * cutlass.Int64(ROWSF) * cutlass.Int64(CP // 4)
+            rd2 = cutlass.Int64(e) * cutlass.Int64(ROWSF) * cutlass.Int64(CP // 2)
+            rrb2 = cutlass.Int32(e) * ROWSF
+            zb2 = cutlass.Int32(_sf_row_base(nsafe, CP))
+            eclip = cutlass.max(gR[E * ROWSF - 1] - 1, 0)
 
         NST = KT // STEP
         rws = [
@@ -647,7 +762,26 @@ def k_gemm2(
             kb = kt // STEP
             for st in cutlass.range_constexpr(NST):
                 cute.copy(WATOM, gWg[(None, (kb + st) * TPR + kh)], rws[st])
-            sfv = [gSF16[sfg2 + (kb + st) * SFST] for st in range(NST)]
+            if cutlass.const_expr(CSF):
+                # Pre-barrier decode, see k_gemm1.
+                sf_pairs = [
+                    _csf_pair(
+                        gB,
+                        gD,
+                        gR,
+                        gE,
+                        gL,
+                        rb2,
+                        rd2,
+                        rrb2,
+                        eclip,
+                        zb2 + (kgc // 2) * 512 + (kgc % 2) * 2,
+                        CP,
+                    )
+                    for kgc in [kh + (kb + st) * TPR for st in range(NST)]
+                ]
+            else:
+                sfv = [gSF16[sfg2 + (kb + st) * SFST] for st in range(NST)]
             cute.arch.barrier()
             for p in cutlass.range_constexpr(NPASS):
                 f = p * (TPB * 8) + tid * 8
@@ -713,7 +847,10 @@ def k_gemm2(
             cute.arch.barrier()
 
             for st in cutlass.range_constexpr(NST):
-                g0, g1 = _sfsplit(sfv[st])
+                if cutlass.const_expr(CSF):
+                    g0, g1 = sf_pairs[st]
+                else:
+                    g0, g1 = _sfsplit(sfv[st])
                 for j in cutlass.range_constexpr(2):
                     _decode16(rw4s[st], j, wf)
                     sh = g0 if j == 0 else g1
@@ -1432,6 +1569,16 @@ def moe_jit(
     gFS,
     gO,
     gSC,
+    gB13,
+    gD13,
+    gR13,
+    gEX13,
+    gL13,
+    gB2,
+    gD2,
+    gR2,
+    gEX2,
+    gL2,
     stream: cuda.CUstream,
     H: cutlass.Constexpr,
     I: cutlass.Constexpr,
@@ -1465,6 +1612,9 @@ def moe_jit(
     OOF: cutlass.Constexpr,
     AFUSE: cutlass.Constexpr,
     DOTC: cutlass.Constexpr = 0,
+    CSF: cutlass.Constexpr = 0,
+    ROWS13: cutlass.Constexpr = 0,
+    ROWS2: cutlass.Constexpr = 0,
 ):
     if cutlass.const_expr(not NOROUTE):
         k_route(gIds, gWts, gSC, gFS, E, EP, S, TOPK, BM, BMAX, OOF, SP2, H).launch(
@@ -1497,7 +1647,14 @@ def moe_jit(
         TOPK,
         E,
         S,
+        gB13,
+        gD13,
+        gR13,
+        gEX13,
+        gL13,
         DOTC,
+        CSF,
+        ROWS13,
     ).launch(
         stream=stream,
         grid=(BMAX, NT13, SP1),
@@ -1538,7 +1695,14 @@ def moe_jit(
         AFUSE,
         SWIGLU,
         N13,
+        gB2,
+        gD2,
+        gR2,
+        gEX2,
+        gL2,
         DOTC,
+        CSF,
+        ROWS2,
     ).launch(
         stream=stream,
         grid=(BMAX, NT2, SP2),
@@ -1752,7 +1916,7 @@ def _persistent_plan(T, H, I, N13, TOPK, S, dev, sf13, sf2):
     return consts, OOF + S * SP2 * H, 4 + S + T
 
 
-def _tiled_plan(T, H, I, N13, E, TOPK, S, BM, sf13, sf2):
+def _tiled_plan(T, H, I, N13, E, TOPK, S, BM, sf13, sf2, csf=False):
     """Plan for the separate routing, GEMM, activation and finalize launches."""
     nblk = min(min(E, S) + (S // BM if BM > 1 else 0), S)
     noroute = BM == 1
@@ -1801,6 +1965,12 @@ def _tiled_plan(T, H, I, N13, E, TOPK, S, BM, sf13, sf2):
         AFUSE=S <= 512,
         # A single deep FMA chain pays off only with enough row accumulators.
         DOTC=1 if BM >= 16 else 2,
+        # In-GEMM CSF decode: the GEMMs rebuild the e4m3 pairs from the
+        # compressed planes instead of reading the expanded arena.  ROWS13 /
+        # ROWS2 are the swizzled row counts the CSR planes are indexed by.
+        CSF=1 if csf else 0,
+        ROWS13=sf13[1],
+        ROWS2=sf2[1],
     )
     return consts, OOF + S * SP2 * H + S, 2 * S + 3 * BMAX + 1
 
@@ -1809,10 +1979,12 @@ def _scale_shape(E: int, rows: int, k: int) -> tuple[int, int, int]:
     return (E, (rows + 127) // 128 * 128, ((k // 16) + 3) // 4 * 4)
 
 
-def _entry(T, H, I, N13, E, TOPK, dev):
+def _entry(T, H, I, N13, E, TOPK, dev, csf=False):
     sf13 = _scale_shape(E, N13, H)
     sf2 = _scale_shape(E, H, I)
-    key = (dev, T, H, I, N13, E, TOPK)
+    # CSF changes the compiled specialization (extra kernel arguments and a
+    # different scale-decode path), so it is part of the cache key.
+    key = (dev, T, H, I, N13, E, TOPK, csf)
     entry = _COMPILED.get(key)
     if entry is None:
         from sglang.srt.environ import envs
@@ -1825,12 +1997,12 @@ def _entry(T, H, I, N13, E, TOPK, dev):
         # default and the persistent arm is an escape hatch only.
         plan = (
             _persistent_plan(T, H, I, N13, TOPK, S, dev, sf13, sf2)
-            if BM == 1 and envs.SGLANG_SM12X_W4A16_PERSISTENT.get()
+            if BM == 1 and not csf and envs.SGLANG_SM12X_W4A16_PERSISTENT.get()
             else None
         )
         persistent = plan is not None
         if not persistent:
-            plan = _tiled_plan(T, H, I, N13, E, TOPK, S, BM, sf13, sf2)
+            plan = _tiled_plan(T, H, I, N13, E, TOPK, S, BM, sf13, sf2, csf=csf)
         consts, fp32_elems, int32_elems = plan
         sizes = (fp32_elems, int32_elems, max(1, S * I))
         entry = [persistent, consts, sizes, None]
@@ -1886,6 +2058,8 @@ def run_moe_w4a16(
     w2_gs: torch.Tensor,
     out: torch.Tensor,
     workspace: Optional[list[torch.Tensor]] = None,
+    csf13=None,
+    csf2=None,
 ) -> torch.Tensor:
     """Routed-expert W4A16 MoE forward into ``out``.
 
@@ -1896,12 +2070,19 @@ def run_moe_w4a16(
         topk_weights: FP32 ``[T, TOPK]`` router weights.
         w13: uint8 ``[E, N13, H/2]``; ``N13 == 2*I`` is SwiGLU with gate rows
             first, ``N13 == I`` is ReLU2.
-        w13_sf: E4M3 ``[E, pad128(N13), pad4(H/16)]`` 128x4-swizzled scales.
+        w13_sf: E4M3 ``[E, pad128(N13), pad4(H/16)]`` 128x4-swizzled scales;
+            with ``csf13`` given this is the expansion arena the kernels do
+            not read (still validated, so callers cannot mix the two).
         w13_gs: FP32 ``[E]`` global scales.
         w2, w2_sf, w2_gs: the same for the ``[E, H, I/2]`` down projection.
         out: BF16 ``[T, H]`` output.
         workspace: from ``allocate_workspace`` for this token count; a fresh
             one is allocated when omitted.
+        csf13, csf2: ``CsfScaleBundle`` for the two projections
+            (``sglang.srt.layers.moe.csf_nvfp4``).  When both are given the
+            GEMMs decode the compressed block scales in-register, so the
+            caller must not expand an arena first; ``w13_sf`` / ``w2_sf`` are
+            then unused by the kernels.
 
     Kernels are specialized and cached per token count and weight geometry;
     the first call for a new shape compiles and must not run under CUDA graph
@@ -1912,11 +2093,19 @@ def run_moe_w4a16(
     I = w2.shape[2] * 2
     TOPK = topk_ids.shape[1]
     dev = hidden_states.device
+    csf = csf13 is not None or csf2 is not None
     if _scale_shape(E, N13, H) != tuple(w13_sf.shape) or _scale_shape(E, H, I) != tuple(
         w2_sf.shape
     ):
         raise ValueError("w13_sf / w2_sf must be [E, pad128(rows), pad4(K/16)].")
-    entry = _entry(T, H, I, N13, E, TOPK, dev)
+    if csf:
+        if csf13 is None or csf2 is None:
+            raise ValueError("csf13 and csf2 must be given together.")
+        if (csf13.rows, csf13.cols) != (w13_sf.shape[1], w13_sf.shape[2]):
+            raise ValueError("csf13 does not match the w13 scale geometry.")
+        if (csf2.rows, csf2.cols) != (w2_sf.shape[1], w2_sf.shape[2]):
+            raise ValueError("csf2 does not match the w2 scale geometry.")
+    entry = _entry(T, H, I, N13, E, TOPK, dev, csf=csf)
     persistent, consts, sizes, compiled = entry
     if compiled is None and torch.cuda.is_current_stream_capturing():
         raise RuntimeError(
@@ -1962,6 +2151,12 @@ def run_moe_w4a16(
             scratch[0],
             out.view(-1),
             scratch[1],
+        )
+        # The CSF planes are positional launcher arguments even for the raw
+        # arm (the DSL binds args by position); dummy slices of the already
+        # zeroed scratch are never dereferenced when CSF=0.
+        args += (
+            csf13.decode_args() + csf2.decode_args() if csf else (scratch[0][:1],) * 10
         )
         launcher = moe_jit
     if compiled is None:

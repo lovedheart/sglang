@@ -1,29 +1,50 @@
 """CSF-compressed NVFP4 block scales for the sm12x W4A16 MoE path.
 
-CSF (compressed scale factors, flashinfer ``quantization/csf.py``) stores an
-e4m3 block-scale matrix as, per 16-row slab: 16 base bytes + 4-bit delta
-codes (two per byte, low nibble first) for each row, plus an exception list
-of ``(flat_position, byte)`` pairs for values outside the row's 16-value
-window.  The format is lossless, but on raw modelopt-exported scales the
-delta codes spread over the whole e4m3 code space, so plain CSF *inflates*
-this model family (measured mean ratio 0.75 on the LLaDA3.0-Air preview
-checkpoint).  Like the b12x planner (``flashinfer.experimental.b12x.moe.
-fused_moe.planning``, ``repack_nvfp4_csf_batch(value_lut=...)``) we first
-remap each payload's distinct scale bytes to consecutive integers: real
-checkpoints use ~26 distinct codes per tensor, so the per-row window then
-covers almost everything and the measured ratio becomes 1.87.
+CSF (compressed scale factors) stores a swizzled e4m3 block-scale matrix as
+per-group bases + 4-bit windowed deltas + an exception list.  Raw modelopt
+exports do not fit flashinfer's ``encode_csf_scales`` window (per-16-ROW:
+real checkpoints draw ~50 distinct codes, leaving 28-41 exceptions per
+16-row slab); this module instead uses one best-fit 16-value window per
+16-ROW x 4-COLUMN group -- the contiguous swizzle ``uint32`` a consumer
+fetches anyway -- which on the mtpV4 export measured 0.08-0.18% exception
+bytes at ~1.25x storage reduction.  Like flashinfer, values are first
+remapped through a value LUT (distinct codes -> consecutive integers) so a
+16-wide window covers them.
 
-The runner-side contract:
+Format contract (CUDA tensors, immutable after ``encode_swizzled_sf``):
 
-* Encoding happens once at weight load (``encode_swizzled_sf`` below; it
-  syncs to the host, so it must not run under CUDA-graph capture).
-* The forward path expands only the experts present in ``topk_ids`` into a
-  persistent, allocation-once swizzled scratch arena (same graph-address
-  discipline as the sm12x workspace arenas).  Bytes written are exactly the
-  original swizzled scales -- the decode applies the value-LUT inverse --
-  so downstream kernels are bit-identical to the raw-storage path.
-* Arena slots of inactive experts keep stale bytes; those rows carry zero
-  routed tokens, so no kernel tile ever reads them.
+* ``base``   uint8 ``[E, rows, CP // 4]`` -- window floor per group.
+* ``delta``  uint8 ``[E, rows, CP // 2]`` -- byte j packs columns 2j, 2j+1:
+  low nibble = column 2j, high nibble = column 2j+1 (offset from the group
+  base); exception bytes keep their (garbage) nibble and get overridden.
+* ``row_exc`` int32 ``[E, rows]`` -- global inclusive-cumsum CSR offsets over
+  the per-row exception counts: expert ``e`` row ``r`` owns the exception
+  range ``(row_exc.flat[e * rows + r - 1], row_exc.flat[e * rows + r]]``
+  (the row's entry is the END offset, the previous entry the START; the
+  final entry is the live count), at most ``MAX_ROW_EXC`` entries sorted by
+  column (encode rejects rows above the cap so the in-kernel scan is
+  exhaustive by construction).
+* ``exceptions`` uint32 ``[N >= 1]`` -- ``(remapped_code << 24) |
+  flat_position``, ``flat_position = row * CP + col`` (both fields fit a
+  positive int32, so kernels read the tensor through an int32 view); the
+  original byte is ``lut_inv[remapped_code]``.
+* ``lut_inv`` uint8 ``[256]`` -- inverse of the value LUT.
+
+Decoding byte ``(r, c)``: ``lut_inv[(base[r, c // 4] + nibble) & 0xFF]``
+with ``nibble = (delta[r, c // 2] >> (4 * (c & 1))) & 0xF``, overridden by
+the row's exception whose position matches ``(r, c)``.
+
+Consumers, all bit-exact against the raw payload (round-trip is asserted at
+encode time before the bundle is ever returned):
+
+* the sm12x W4A16 GEMM kernels decode scale pairs in-register from the
+  planes (``decode_args()``), no arena and no per-call launches;
+* ``expand_csf_scales`` decodes routed experts into a persistent swizzled
+  arena -- used by the W4A4/W4A8 prefill arms and the persistent-kernel
+  escape hatch, which read scales tile-wise from the raw layout.
+
+Encoding syncs to the host and must not run under CUDA-graph capture;
+everything downstream is capture-safe.
 """
 
 from __future__ import annotations
@@ -37,86 +58,174 @@ import triton.language as tl
 
 logger = logging.getLogger(__name__)
 
-# CSF planes are per 16-row slab; swizzled SF rows are multiples of 128, so
-# this always divides.  Kept as a constant to mirror flashinfer's contract.
+# Swizzled SF rows come in 128-row blocks; one 16-row slab is one expand
+# kernel tile.  Columns are grouped 4-wide (base) and 2-wide (delta nibble
+# pair); both divide the swizzled column count by construction.
 _SLAB_ROWS = 16
 
-# Ratio below which CSF storage is not worth a forward-time expand.
+# Ratio below which CSF storage is not worth any decoding path.
 _MIN_RATIO = 1.05
+
+# In-kernel bounded exception scan capacity per row.  g4 best-fit left <= 8
+# exceptions in the worst real-model row; encode rejects higher rows so the
+# kernel scan of MAX_ROW_EXC entries is always exhaustive.
+MAX_ROW_EXC = 16
+
+_WINDOW = 15  # inclusive: base .. base + 15
+
+# triton-visible aliases (kernels may only reference module globals that
+# are tl.constexpr instances).
+_SLAB = tl.constexpr(_SLAB_ROWS)
+_MAXEXC = tl.constexpr(MAX_ROW_EXC)
 
 
 @dataclass(frozen=True)
 class CsfScaleBundle:
-    """Compressed form of one projection's swizzled scale payload.
+    """Compressed form of one projection's swizzled scale payload (g4)."""
 
-    All tensors are CUDA and immutable after ``encode_swizzled_sf`` returns.
-    Layouts follow flashinfer ``CsfScales``: ``fixed`` is
-    ``[E, rows // 16, 16 * (1 + cols // 2)]`` uint8 (16 base bytes per slab,
-    then each row's cols/2 bytes of packed nibbles), ``exceptions`` is uint32
-    with ``position = row * cols + col`` in the low 24 bits and the byte in
-    the high 8, ``exc_offsets`` is int32 ``[E * rows // 16 + 1]`` giving each
-    slab's exception range, and ``lut_inv`` is the uint8 ``[256]`` inverse of
-    the value-LUT applied before encoding.
-    """
-
-    fixed: torch.Tensor
-    exceptions: torch.Tensor
-    exc_offsets: torch.Tensor
-    lut_inv: torch.Tensor
+    base: torch.Tensor  # uint8 [E, rows, CP // 4]
+    delta: torch.Tensor  # uint8 [E, rows, CP // 2]
+    row_exc: torch.Tensor  # int32 [E, rows] global inclusive CSR end-offsets
+    exceptions: torch.Tensor  # uint32 [N >= 1], may be all-unused
+    lut_inv: torch.Tensor  # uint8 [256]
     rows: int
     cols: int
     ratio: float
+    n_exc: int  # live exception count (exceptions.numel() may pad to >= 1)
 
     @property
     def compressed_bytes(self) -> int:
-        return self.fixed.numel() + self.exceptions.numel() * 4
+        return (
+            self.base.numel()
+            + self.delta.numel()
+            + self.row_exc.numel() * 4
+            + self.n_exc * 4
+        )
 
     @property
     def raw_bytes(self) -> int:
-        return self.fixed.shape[0] * self.rows * self.cols
+        return self.base.shape[0] * self.rows * self.cols
+
+    def decode_args(self) -> tuple[torch.Tensor, ...]:
+        """Flat tensor pack for the sm12x GEMM kernels (see module header)."""
+        return (
+            self.base.view(-1),
+            self.delta.view(-1),
+            self.row_exc.view(-1),
+            self.exceptions.view(torch.int32),
+            self.lut_inv,
+        )
 
 
 def encode_swizzled_sf(sf: torch.Tensor) -> CsfScaleBundle | None:
-    """Encode a swizzled per-expert scale payload ``[E, rows, cols]`` (1-byte dtype).
+    """Compress a swizzled per-expert scale payload ``[E, rows, cols]``.
 
-    Returns ``None`` when geometry or the codec rejects the tensor, or when
-    the compression ratio does not clear ``_MIN_RATIO`` (caller keeps raw).
+    Returns ``None`` when geometry or the codec rejects the tensor, when a
+    row needs more than ``MAX_ROW_EXC`` exceptions, when the round-trip is
+    not byte-exact, or when the ratio does not clear ``_MIN_RATIO`` (the
+    caller keeps the raw payload in all cases).
     """
     if sf.dtype not in (torch.float8_e4m3fn, torch.uint8):
         return None
     if sf.dim() != 3 or not sf.is_contiguous():
         return None
     e, rows, cols = sf.shape
-    if rows % _SLAB_ROWS or cols % 2 or rows * cols > 1 << 24:
+    if rows % _SLAB_ROWS or cols % 4 or rows * cols > 1 << 24:
         return None
-    try:
-        from flashinfer.quantization import encode_csf_scales
-    except ImportError:
-        logger.debug("CSF: flashinfer quantization module unavailable")
-        return None
+    g4 = cols // 4
 
     raw = sf.view(torch.uint8)
     device = raw.device
-    # Value-LUT: distinct codes -> consecutive bytes (order-preserving, so
-    # row bases + 4-bit deltas cover nearly everything after remapping).
+    # Value LUT: distinct codes -> consecutive bytes (order-preserving, so a
+    # 16-wide window covers most 4-value groups after remapping).
     vals = torch.unique(raw)
-    lut = torch.zeros(256, dtype=torch.uint8, device=device)
-    lut[vals.to(torch.int64)] = torch.arange(
-        vals.numel(), dtype=torch.uint8, device=device
+    if vals.numel() > 240:
+        return None
+    lut_idx = torch.zeros(256, dtype=torch.long, device=device)
+    lut_idx[vals.to(torch.int64)] = torch.arange(vals.numel(), device=device)
+    remapped = lut_idx[raw.view(-1).long()].to(torch.int16).reshape(e, rows, g4, 4)
+
+    # Best-fit base per group: window floor at one of the (sorted) member
+    # codes with maximal coverage; ties prefer the lowest start (argmax
+    # returns the first maximum).
+    sv = torch.sort(remapped, dim=-1).values
+    cov = (
+        (remapped.unsqueeze(-1) >= sv.unsqueeze(-1))
+        & (remapped.unsqueeze(-1) <= sv.unsqueeze(-1) + _WINDOW)
+    ).sum(-2)  # [e, rows, g4, 4]: coverage if base = sv[..., i]
+    base = sv.gather(-1, cov.argmax(-1, keepdim=True)).squeeze(-1)  # int16
+    exc_mask = (remapped < base.unsqueeze(-1)) | (
+        remapped > (base + _WINDOW).unsqueeze(-1)
+    )  # [e, rows, g4, 4]
+    per_row = exc_mask.sum((-1, -2))  # [e, rows]
+    if int(per_row.amax()) > MAX_ROW_EXC:
+        logger.debug(
+            "CSF: %d exceptions in one row exceeds cap %d; keeping raw",
+            int(per_row.amax()),
+            MAX_ROW_EXC,
+        )
+        return None
+
+    flat_mask = exc_mask.reshape(e, rows * cols)
+    remap_flat = remapped.reshape(e, rows * cols)
+    nib = (remap_flat - base.repeat_interleave(4, dim=-1).reshape(e, rows * cols)) & 0xF
+    delta = (
+        ((nib[:, ::2] | (nib[:, 1::2] << 4)) & 0xFF)
+        .to(torch.uint8)
+        .reshape(e, rows, cols // 2)
     )
-    remapped = lut[raw.long()].contiguous()
-    csf = encode_csf_scales(remapped)
-    exceptions = csf.exceptions
+
+    # CSR exceptions, GLOBAL inclusive-cumsum offsets over the flattened
+    # [e, rows] row counts: expert ``e`` row ``r`` owns exception range
+    # (row_exc.flat[e * rows + r - 1], row_exc.flat[e * rows + r]] -- the
+    # row's entry is its END offset and the previous entry (any expert, any
+    # earlier row) is its START, so expert seams work without a separate
+    # base and the last entry of the whole tensor is the live count.  The
+    # slab kernels scan rows within one expert; row_exc stays [e, rows] so
+    # no read crosses into another tensor.  ``exceptions`` carries one
+    # in-bounds sentinel slot so the in-GEMM decoder's clamped probe at
+    # rc == 0 is safe.  nonzero() on a row-major mask is position-ascending.
+    nz = flat_mask.nonzero()  # [N, 2]: (expert, flat)
+    n_exc = nz.shape[0]
+    # ``remapped_code << 24 | flat_position`` (code in the top byte, position
+    # in the low 24 bits, packed via int64: torch lacks uint32 bitwise ops on
+    # CUDA).  Both fit signed int32 positively (positions < 2**24 < 2**27),
+    # so the kernel-side int32 view extracts cleanly.
+    exceptions = torch.zeros(n_exc + 1, dtype=torch.uint32, device=device)
+    if n_exc:
+        packed = torch.bitwise_or(
+            torch.bitwise_left_shift(
+                remap_flat[nz[:, 0], nz[:, 1]].to(torch.int64).cpu(), 24
+            ),
+            nz[:, 1].to(torch.int64).cpu(),
+        )
+        exceptions[:n_exc] = torch.from_numpy(
+            packed.numpy().astype("uint32", casting="unsafe")
+        ).to(device)
+    row_exc = (
+        per_row.reshape(-1)
+        .to(torch.int32)
+        .cumsum(0, dtype=torch.int32)
+        .reshape(e, rows)
+    )  # global inclusive offsets; flat[-1] == n_exc
+
     inv = torch.zeros(256, dtype=torch.uint8, device=device)
     inv[: vals.numel()] = vals.to(torch.uint8)
+
     bundle = CsfScaleBundle(
-        fixed=csf.fixed,
-        exceptions=exceptions,
-        exc_offsets=csf.exc_offsets,
+        base=base.to(torch.uint8).contiguous(),
+        delta=delta.contiguous(),
+        row_exc=row_exc.contiguous(),
+        exceptions=exceptions.contiguous(),
         lut_inv=inv,
         rows=rows,
         cols=cols,
-        ratio=raw.numel() / max(1, csf.fixed.numel() + exceptions.numel() * 4),
+        ratio=raw.numel()
+        / max(
+            1,
+            base.numel() + delta.numel() + row_exc.numel() * 4 + n_exc * 4,
+        ),
+        n_exc=n_exc,
     )
     if bundle.ratio < _MIN_RATIO:
         logger.debug(
@@ -128,10 +237,178 @@ def encode_swizzled_sf(sf: torch.Tensor) -> CsfScaleBundle | None:
             cols,
         )
         return None
+
+    # Lossless oracle before anything consumes the bundle.
+    out = torch.empty_like(raw)
+    _expand_all(bundle, out)
+    if not torch.equal(out, raw):
+        logger.warning("CSF: round-trip mismatch; keeping raw scales")
+        return None
     return bundle
 
 
 # --------------------------------------------------------------- expansion
+
+
+@triton.jit
+def _expand_slabs_kernel(
+    base_ptr,
+    delta_ptr,
+    lut_ptr,
+    ids_ptr,
+    out_ptr,
+    rows,
+    cols,
+    e,
+    by_ids: tl.constexpr,  # 1: one CTA per (routed slot, slab), no mask
+    BLOCK_C: tl.constexpr,
+):
+    """Decode one (expert, 16-row slab) of g4 planes into the arena.
+
+    With ``by_ids`` the expert comes from ``ids_ptr[pid]`` (routed-slot
+    grid: no route mask, no inactive CTAs; pad ids < 0 or >= e exit; slots
+    repeating an expert rewrite byte-identical values, so the concurrent
+    same-value byte stores are benign).  Otherwise the (expert, slab) grid
+    consults the route mask.  Exception overrides run in a second launch:
+    within a CTA a vector store from one lane and a scalar store from
+    another have no ordering, and exceptions target positions the nibble
+    pass already wrote.
+    """
+    pid_e = tl.load(ids_ptr + tl.program_id(0)) if by_ids else tl.program_id(0)
+    pid_s = tl.program_id(1)
+    if not by_ids:
+        if tl.load(ids_ptr + pid_e) == 0:
+            return
+    elif (pid_e < 0) | (pid_e >= e):
+        return
+
+    rows0 = pid_s * _SLAB
+    r = rows0 + tl.arange(0, _SLAB)[:, None]
+    er = pid_e * rows + r
+    col = tl.arange(0, BLOCK_C)[None, :]
+    cmask = col < cols
+
+    b = tl.load(base_ptr + er * (cols // 4) + col // 4, mask=cmask, other=0)
+    d = tl.load(delta_ptr + er * (cols // 2) + col // 2, mask=cmask, other=0)
+    nib = tl.where(col % 2 == 0, d & 0xF, d >> 4)
+    vals = tl.load(lut_ptr + ((b + nib) & 0xFF), mask=cmask, other=0)
+    out_e = pid_e.to(tl.int64) * (rows * cols)
+    tl.store(out_ptr + out_e + r * cols + col, vals, mask=cmask)
+
+
+@triton.jit
+def _expand_exceptions_kernel(
+    exc_ptr,
+    rexc_ptr,
+    lut_ptr,
+    mask_ptr,
+    out_ptr,
+    rows,
+    cols,
+):
+    """Apply each active expert's exception overrides (row CSR).
+
+    Separate launch so the kernel boundary orders these stores after the
+    nibble pass; ``_MAXEXC`` bounds the per-row scan (encode caps rows
+    at that many exceptions, so scanning it exhaustively is exact).
+    """
+    pid_e = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    if tl.load(mask_ptr + pid_e) == 0:  # inactive expert: keep scratch untouched
+        return
+    out_e = pid_e.to(tl.int64) * (rows * cols)
+    for rr in tl.static_range(_SLAB):
+        r = pid_s * _SLAB + rr
+        end = tl.load(rexc_ptr + pid_e * rows + r)
+        # a row's exceptions end at its own offset and start at the previous
+        # row's flat entry (crossing the expert seam); expert 0 row 0 starts
+        # at 0 and never loads index -1.
+        flat = pid_e * rows + r
+        start = tl.where(flat > 0, tl.load(rexc_ptr + flat - 1), 0)
+        for u in tl.static_range(_MAXEXC):
+            if u < end - start:
+                ex = tl.load(exc_ptr + start + u)
+                pos = (ex & 0xFFFFFF).to(tl.int32)  # pos-low / code-high packing
+                byte = tl.load(lut_ptr + (ex >> 24).to(tl.int32))
+                tl.store(out_ptr + out_e + pos, byte)
+
+
+@triton.jit
+def _expand_exceptions_by_ids_kernel(
+    exc_ptr,
+    rexc_ptr,
+    lut_ptr,
+    ids_ptr,
+    out_ptr,
+    rows,
+    cols,
+    e,
+):
+    """Exception overrides for one routed slot's rows (see the masked twin
+    for why this is a separate launch).  Repeated expert slots re-apply the
+    same bytes; pads exit after one load."""
+    pid_e = tl.load(ids_ptr + tl.program_id(0))
+    pid_s = tl.program_id(1)
+    if (pid_e < 0) | (pid_e >= e):
+        return
+    out_e = pid_e.to(tl.int64) * (rows * cols)
+    for rr in tl.static_range(_SLAB):
+        r = pid_s * _SLAB + rr
+        end = tl.load(rexc_ptr + pid_e * rows + r)
+        # a row's exceptions end at its own offset and start at the previous
+        # row's flat entry (crossing the expert seam); expert 0 row 0 starts
+        # at 0 and never loads index -1.
+        flat = pid_e * rows + r
+        start = tl.where(flat > 0, tl.load(rexc_ptr + flat - 1), 0)
+        for u in tl.static_range(_MAXEXC):
+            if u < end - start:
+                ex = tl.load(exc_ptr + start + u)
+                pos = (ex & 0xFFFFFF).to(tl.int32)  # pos-low / code-high packing
+                byte = tl.load(lut_ptr + (ex >> 24).to(tl.int32))
+                tl.store(out_ptr + out_e + pos, byte)
+
+
+_ONE_MASK: dict[tuple, torch.Tensor] = {}  # (device, e) -> all-ones mask
+
+
+def _all_ones_mask(e: int, device) -> torch.Tensor:
+    key = (device, e)
+    m = _ONE_MASK.get(key)
+    if m is None:
+        m = torch.ones(e, dtype=torch.int8, device=device)
+        _ONE_MASK[key] = m
+    return m
+
+
+def _expand_all(bundle: CsfScaleBundle, out: torch.Tensor) -> None:
+    """Decode every expert of ``bundle`` into ``out`` (raw layout)."""
+    e, rows, cols = out.shape
+    mask = _all_ones_mask(e, out.device)
+    _expand_slabs_kernel[(e, rows // _SLAB_ROWS, 1)](
+        bundle.base.view(-1),
+        bundle.delta.view(-1),
+        bundle.lut_inv,
+        mask,
+        out,
+        rows,
+        cols,
+        e,
+        by_ids=False,
+        BLOCK_C=triton.next_power_of_2(cols),
+        num_warps=4,
+    )
+    if bundle.n_exc:
+        _expand_exceptions_kernel[(e, rows // _SLAB_ROWS, 1)](
+            bundle.exceptions,
+            bundle.row_exc,
+            bundle.lut_inv,
+            mask,
+            out,
+            rows,
+            cols,
+            num_warps=1,
+        )
+
 
 _SCRATCH: dict[tuple, torch.Tensor] = {}  # (device, e, rows, cols) -> arena
 _MASKS: dict[tuple, torch.Tensor] = {}  # (device, e) -> int8 route mask
@@ -165,177 +442,6 @@ def _route_mask_kernel(ids_ptr, mask_ptr, n_ids, e, BLOCK: tl.constexpr):
     tl.store(mask_ptr + tl.where(ok, ids, 0), 1, mask=ok)
 
 
-# Grid-size crossover for the expansion.  The masked per-(expert, slab) grid
-# always launches exactly E x rows/16 CTAs; the routed-slot-direct grid
-# launches ids.numel() x rows/16 (slots whose id is a pad exit early, like
-# the masked grid's inactive-expert CTAs do).  At or below ids.numel() == E
-# the direct grid is no larger -- and at the tie it also skips the
-# build_route_mask launch -- while below it the masked grid's CTA-dispatch
-# tax (~1 us per inactive-expert slab CTA, measured 139 us per layer-step at
-# E=512) otherwise dominates the MoE kernel it feeds (16-58 us).  Above the
-# tie the masked grid launches fewer CTAs and wins by de-duplicating
-# repeated experts, so it stays.
-def _use_direct_ids(topk_ids: torch.Tensor, e: int) -> bool:
-    return topk_ids.numel() <= e
-
-
-@triton.jit
-def _expand_kernel(
-    fixed_ptr,
-    lut_ptr,
-    mask_ptr,
-    out_ptr,
-    rows,
-    cols,
-    stride_fixed_e,
-    stride_fixed_s,
-    BLOCK_C: tl.constexpr,
-):
-    """Decode one (expert, 16-row slab) of CSF into the swizzled scratch.
-
-    One program per slab; slabs of inactive experts exit without writing.
-    Exception overrides run in a second launch (_expand_exceptions_kernel):
-    within a CTA there is no ordering between a vector store from one lane
-    and a scalar store from another to the same address, and CSF exceptions
-    target exactly the positions the nibble pass already wrote.
-    """
-    pid_e = tl.program_id(0)
-    pid_s = tl.program_id(1)
-    if tl.load(mask_ptr + pid_e) == 0:
-        return
-
-    slab_base = fixed_ptr + pid_e * stride_fixed_e + pid_s * stride_fixed_s
-    out_e = out_ptr + pid_e.to(tl.int64) * (rows * cols)
-
-    row = tl.arange(0, 16)
-    bases = tl.load(slab_base + row)
-
-    col = tl.arange(0, BLOCK_C)
-    cmask = col < cols
-    code_base = slab_base + 16 + row[:, None] * (cols // 2)
-    code_bytes = tl.load(code_base + col[None, :] // 2, mask=cmask[None, :], other=0)
-    nib = tl.where(col[None, :] % 2 == 0, code_bytes & 0xF, code_bytes >> 4)
-    vals = (bases[:, None] + nib) & 0xFF
-    vals = tl.load(lut_ptr + vals, mask=cmask[None, :], other=0)  # inverse LUT
-    out_rows = pid_s * 16 + row
-    tl.store(out_e + out_rows[:, None] * cols + col[None, :], vals, mask=cmask[None, :])
-
-
-@triton.jit
-def _expand_exceptions_kernel(
-    exc_ptr,
-    off_ptr,
-    lut_ptr,
-    mask_ptr,
-    out_ptr,
-    rows,
-    cols,
-):
-    """Apply a slab's exception overrides (positions flat within the matrix).
-
-    Separate launch so the kernel boundary orders these stores after the
-    nibble pass.  The (expert, slab) grid repeats the route-mask guard:
-    inactive experts must keep their untouched scratch slots.
-    """
-    pid_e = tl.program_id(0)
-    pid_s = tl.program_id(1)
-    if tl.load(mask_ptr + pid_e) == 0:  # inactive expert: keep scratch untouched
-        return
-    start = tl.load(off_ptr + pid_e * (rows // 16) + pid_s)
-    end = tl.load(off_ptr + pid_e * (rows // 16) + pid_s + 1)
-    if start == end:
-        return
-    out_e = out_ptr + pid_e.to(tl.int64) * (rows * cols)
-    idx = start
-    while idx < end:
-        ex = tl.load(exc_ptr + idx)
-        pos = ex & 0xFFFFFF
-        byte = tl.load(lut_ptr + (ex >> 24))
-        tl.store(out_e + pos, byte)
-        idx += 1
-
-
-@triton.jit
-def _expand_by_ids_kernel(
-    fixed_ptr,
-    lut_ptr,
-    ids_ptr,
-    out_ptr,
-    e,
-    rows,
-    cols,
-    stride_fixed_e,
-    stride_fixed_s,
-    BLOCK_C: tl.constexpr,
-):
-    """Decode one (routed slot, 16-row slab) of CSF into the swizzled scratch.
-
-    One program per routed slot x slab instead of expert x slab: at decode
-    sizes (fewer routed slots than experts) this drops the launch from
-    E x rows/16 mostly-early-exit CTAs to ids.numel() x rows/16 working
-    ones.  Out-of-range slot ids (pad/dummy, <0 or >=e) exit like the masked
-    kernel does; slots repeating an expert rewrite byte-identical values,
-    so the concurrent same-value byte stores are benign.  Exception
-    overrides run in a second launch for the same ordering reason as
-    ``_expand_exceptions_kernel``.
-    """
-    pid = tl.program_id(0)
-    pid_s = tl.program_id(1)
-    pid_e = tl.load(ids_ptr + pid)
-    if (pid_e < 0) | (pid_e >= e):
-        return
-
-    slab_base = fixed_ptr + pid_e.to(tl.int64) * stride_fixed_e + pid_s * stride_fixed_s
-    out_e = out_ptr + pid_e.to(tl.int64) * (rows * cols)
-
-    row = tl.arange(0, 16)
-    bases = tl.load(slab_base + row)
-
-    col = tl.arange(0, BLOCK_C)
-    cmask = col < cols
-    code_base = slab_base + 16 + row[:, None] * (cols // 2)
-    code_bytes = tl.load(code_base + col[None, :] // 2, mask=cmask[None, :], other=0)
-    nib = tl.where(col[None, :] % 2 == 0, code_bytes & 0xF, code_bytes >> 4)
-    vals = (bases[:, None] + nib) & 0xFF
-    vals = tl.load(lut_ptr + vals, mask=cmask[None, :], other=0)  # inverse LUT
-    out_rows = pid_s * 16 + row
-    tl.store(out_e + out_rows[:, None] * cols + col[None, :], vals, mask=cmask[None, :])
-
-
-@triton.jit
-def _expand_exceptions_by_ids_kernel(
-    exc_ptr,
-    off_ptr,
-    lut_ptr,
-    ids_ptr,
-    out_ptr,
-    e,
-    rows,
-    cols,
-):
-    """Exception overrides for one routed slot's slab (see the masked variant
-    for why this is a separate launch).  Repeated expert slots re-apply the
-    same bytes; pads exit after one load."""
-    pid = tl.program_id(0)
-    pid_s = tl.program_id(1)
-    pid_e = tl.load(ids_ptr + pid)
-    if (pid_e < 0) | (pid_e >= e):
-        return
-    slab = pid_e.to(tl.int64) * (rows // 16) + pid_s
-    start = tl.load(off_ptr + slab)
-    end = tl.load(off_ptr + slab + 1)
-    if start == end:
-        return
-    out_e = out_ptr + pid_e.to(tl.int64) * (rows * cols)
-    idx = start
-    while idx < end:
-        ex = tl.load(exc_ptr + idx)
-        pos = ex & 0xFFFFFF
-        byte = tl.load(lut_ptr + (ex >> 24))
-        tl.store(out_e + pos, byte)
-        idx += 1
-
-
 def build_route_mask(topk_ids: torch.Tensor, e: int) -> torch.Tensor:
     """Byte mask of which experts appear in ``topk_ids`` (persistent buffer).
 
@@ -358,6 +464,15 @@ def build_route_mask(topk_ids: torch.Tensor, e: int) -> torch.Tensor:
     return mask
 
 
+def _use_direct_ids(topk_ids: torch.Tensor, e: int) -> bool:
+    """Routed-slot expansion beats the masked per-expert grid at or below
+    ``topk_ids.numel() == e``: the masked grid always launches E x rows/16
+    mostly-early-exit CTAs, the direct grid launches ids.numel() x rows/16
+    working ones (pads exit) and skips the route-mask launch; above the tie
+    the masked grid is no larger and de-duplicates repeated experts."""
+    return topk_ids.numel() <= e
+
+
 def expand_csf_scales(
     bundle: CsfScaleBundle,
     topk_ids: torch.Tensor,
@@ -367,67 +482,53 @@ def expand_csf_scales(
     """Decode the experts of ``bundle`` that appear in ``topk_ids`` into ``out``.
 
     ``mask`` (see ``build_route_mask``) may be shared across bundles of the
-    same expert count routed by the same ids; one is built on demand.
-    When routed slots are no more numerous than experts (decode), the masked
-    per-expert grid is pure launch tax, so the launch is taken directly from
-    ``topk_ids`` instead and no mask is built.
+    same expert count routed by the same ids; one is built on demand, and
+    no mask is built when the routed-slot-direct grid is taken (decode).
     Capture-safe: no host syncs and no allocation; ``topk_ids`` is read on
     device, so routing may change between CUDA-graph replays.
     """
     e, rows, cols = out.shape
     ids = topk_ids.view(-1)
-    if mask is None and _use_direct_ids(ids, e):
-        ids_grid = ids.numel()
-        _expand_by_ids_kernel[(ids_grid, rows // _SLAB_ROWS, 1)](
-            bundle.fixed,
-            bundle.lut_inv,
-            ids,
-            out,
-            e,
-            rows,
-            cols,
-            bundle.fixed.stride(0),
-            bundle.fixed.stride(1),
-            BLOCK_C=triton.next_power_of_2(cols),
-            num_warps=4,
-        )
-        if bundle.exceptions.numel():
-            _expand_exceptions_by_ids_kernel[(ids_grid, rows // _SLAB_ROWS, 1)](
+    direct = mask is None and _use_direct_ids(ids, e)
+    if mask is None and not direct:
+        mask = build_route_mask(topk_ids, e)
+    elif mask is not None and mask.shape[0] != e:
+        raise ValueError(f"route mask covers {mask.shape[0]} experts, out has {e}")
+    grid_ids = ids if direct else mask
+    _expand_slabs_kernel[(ids.numel() if direct else e, rows // _SLAB_ROWS, 1)](
+        bundle.base.view(-1),
+        bundle.delta.view(-1),
+        bundle.lut_inv,
+        grid_ids,
+        out,
+        rows,
+        cols,
+        e,
+        by_ids=direct,
+        BLOCK_C=triton.next_power_of_2(cols),
+        num_warps=4,
+    )
+    if bundle.n_exc:
+        if direct:
+            _expand_exceptions_by_ids_kernel[(ids.numel(), rows // _SLAB_ROWS, 1)](
                 bundle.exceptions,
-                bundle.exc_offsets,
+                bundle.row_exc,
                 bundle.lut_inv,
                 ids,
                 out,
+                rows,
+                cols,
                 e,
+                num_warps=1,
+            )
+        else:
+            _expand_exceptions_kernel[(e, rows // _SLAB_ROWS, 1)](
+                bundle.exceptions,
+                bundle.row_exc,
+                bundle.lut_inv,
+                mask,
+                out,
                 rows,
                 cols,
                 num_warps=1,
             )
-        return
-    if mask is None:
-        mask = build_route_mask(topk_ids, e)
-    elif mask.shape[0] != e:
-        raise ValueError(f"route mask covers {mask.shape[0]} experts, out has {e}")
-    _expand_kernel[(e, rows // _SLAB_ROWS, 1)](
-        bundle.fixed,
-        bundle.lut_inv,
-        mask,
-        out,
-        rows,
-        cols,
-        bundle.fixed.stride(0),
-        bundle.fixed.stride(1),
-        BLOCK_C=triton.next_power_of_2(cols),
-        num_warps=4,
-    )
-    if bundle.exceptions.numel():
-        _expand_exceptions_kernel[(e, rows // _SLAB_ROWS, 1)](
-            bundle.exceptions,
-            bundle.exc_offsets,
-            bundle.lut_inv,
-            mask,
-            out,
-            rows,
-            cols,
-            num_warps=1,
-        )

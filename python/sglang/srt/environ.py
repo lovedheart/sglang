@@ -1857,16 +1857,16 @@ class Envs:
     # (default) disables it.
     SGLANG_SM12X_W4A8_PREFILL_MIN_TOKENS = EnvInt(0)
     # Store the sm12x_nvfp4_bf16 runner's e4m3 weight block scales as CSF
-    # (compressed scale factors, flashinfer quantization/csf.py) instead of
-    # raw swizzled bytes: at load, per-projection scales are value-LUT
-    # remapped + CSF-encoded (~1.87x smaller on modelopt NVFP4 exports,
-    # lossless), and each MoE launch expands only the routed experts back to
-    # byte-identical swizzled storage in a persistent arena.  Decode and
-    # prefill kernels consume the expanded scales unchanged (bit-exact).
-    # Off by default: costs one expand kernel pair (scales + exceptions) per
-    # projection per MoE layer forward, plus a route-mask build once the
-    # batch routes more slots than there are experts (prefill).  Whole-payload scale readers
-    # are handled, not skipped: the W4A8 FP8 weight cache stands down
+    # (compressed scale factors, see sglang.srt.layers.moe.csf_nvfp4)
+    # instead of raw swizzled bytes: at load, per-projection scales are
+    # value-LUT remapped and encoded into per-4-column-group window bases +
+    # nibble deltas + a CSR exception list (lossless, verified at encode;
+    # ~1.25x smaller on real modelopt exports).  The W4A16 GEMM kernels
+    # decode scale pairs in-register from the planes -- no arena, no
+    # per-call expand launches; bit-exact against the raw payload.
+    # Off by default.  Arms that must see raw layout (W4A4, W4A8,
+    # persistent-kernel hatch) still expand routed experts into a scratch
+    # arena each forward; the W4A8 FP8 weight cache stands down
     # (pointer-keyed on the shared arena), and the W4A4 arm runs with a
     # load-time activation bound (w4a4_cs, derived from the raw scales
     # before the CSF attach frees them) instead of its pointer-keyed

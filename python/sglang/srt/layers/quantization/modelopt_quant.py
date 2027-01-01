@@ -3634,11 +3634,13 @@ class ModelOptNvFp4FusedMoEMethod(FusedMoEMethodBase):
         """Compress this layer's swizzled e4m3 scales into CSF, freeing raw.
 
         See ``sglang.srt.layers.moe.csf_nvfp4``: lossless CSF (value-LUT
-        remapped, per-16-row-slab bases + nibble deltas + exceptions) keeps
-        ~54% of the scale bytes on modelopt exports; every MoE launch
-        expands the routed experts back to byte-identical swizzled storage
-        in a persistent scratch, so kernels stay bit-exact.  Layers whose
-        tensors do not compress above the threshold keep the raw payload.
+        remapped, per-4-column-group base + nibble deltas + a CSR exception
+        list) keeps ~80% of the scale bytes on modelopt exports; the W4A16
+        GEMM kernels decode scale pairs in-register from the planes, and
+        the prefill arms expand routed experts back to byte-identical
+        swizzled storage in a persistent scratch, so every arm stays
+        bit-exact.  Layers whose tensors do not compress above the
+        threshold keep the raw payload.
         """
         from sglang.srt.layers.moe.csf_nvfp4 import encode_swizzled_sf
 

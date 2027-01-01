@@ -22,6 +22,7 @@ import unittest
 
 import torch
 
+from sglang.srt.layers.quantization.utils import swizzle_blockscale
 from sglang.test.ci.ci_register import register_cuda_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -32,8 +33,6 @@ _NEEDS_CUDA = torch.cuda.is_available() and torch.cuda.get_device_capability()[0
 
 def _swizzled_sf(e, n, k, device, seed):
     """Synthetic swizzled e4m3 scales with per-row code locality."""
-    from sglang.srt.layers.quantization.utils import swizzle_blockscale
-
     g = torch.Generator(device=device)
     g.manual_seed(seed)
     palette = torch.linspace(0.03, 0.45, 26, device=device).to(torch.float8_e4m3fn)
@@ -43,21 +42,28 @@ def _swizzled_sf(e, n, k, device, seed):
     return swizzle_blockscale(lin).contiguous()
 
 
-def _swizzled_sf_with_exceptions(e, n, k, device, seed, every=32):
-    """Locality payload with every ``every``-th swizzled row overwritten
-    with full-palette draws: such a row spans more distinct codes than the
-    CSF window (16 per row) can encode as nibble deltas, so the encoder is
-    forced to emit exceptions and the expand override kernel + uint32
-    unpack get executed.  Sparse rows keep the overall ratio profitable.
+def _swizzled_sf_with_exceptions(e, n, k, device, seed, every=8):
+    """Locality payload in which every ``every``-th logical row has one high
+    palette code (>= 18) in every second 4-value block-scale group.  Each
+    touched group spans more than the 16-value g4 window, so the encoder is
+    forced to emit exceptions (one per overflowing group, bounded per row by
+    the encode-time ``MAX_ROW_EXC`` cap) and the override kernels + uint32
+    exception unpack get executed.  Sparse rows keep the ratio profitable.
     """
-    sf = _swizzled_sf(e, n, k, device, seed).view(torch.uint8).clone()
     g = torch.Generator(device=device)
-    g.manual_seed(seed + 1000)
+    g.manual_seed(seed)
     palette = torch.linspace(0.03, 0.45, 26, device=device).to(torch.float8_e4m3fn)
+    band = torch.randint(0, 14, (e, n, 1), device=device, generator=g)
+    jit = torch.randint(0, 4, (e, n, k), device=device, generator=g)
+    idx = (band + jit).clamp_(0, 25).clone()
     rows = torch.arange(0, n, every, device=device)
-    wide = torch.randint(0, 26, (e, rows.numel(), k), device=device, generator=g)
-    sf[:, rows] = palette[wide.long()].view(torch.uint8)
-    return sf.view(torch.float8_e4m3fn)
+    cols = torch.arange(0, k, 2, device=device)
+    blk = idx.index_select(1, rows).index_select(2, cols)
+    blk = torch.randint(18, 26, blk.shape, device=device, generator=g).to(idx.dtype)
+    row_view = idx[:, rows, :]
+    row_view[:, :, cols] = blk
+    idx[:, rows, :] = row_view
+    return swizzle_blockscale(palette[idx.long()]).contiguous()
 
 
 @unittest.skipUnless(_NEEDS_CUDA, "CSF expand kernels require SM120+")
@@ -443,6 +449,7 @@ class TestSm12xCsfScales(CustomTestCase):
             )
             o_raw = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
             o_csf = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
+            o_gemm = torch.empty(T, H, dtype=torch.bfloat16, device=dev)
             run_moe_w4a16(
                 hs, ids, wts, w13, sf13, gs13, w2, sf2, gs2, o_raw, workspace=ws
             )
@@ -461,9 +468,33 @@ class TestSm12xCsfScales(CustomTestCase):
                 o_csf,
                 workspace=ws,
             )
+            # In-GEMM arm: the scratch holds poison, so equality also proves
+            # the kernel decoded from the CSF planes and never touched the
+            # arena.
+            sc13.fill_(0x7F)
+            sc2.fill_(0x7F)
+            run_moe_w4a16(
+                hs,
+                ids,
+                wts,
+                w13,
+                sc13.view(torch.float8_e4m3fn),
+                gs13,
+                w2,
+                sc2.view(torch.float8_e4m3fn),
+                gs2,
+                o_gemm,
+                workspace=ws,
+                csf13=b13,
+                csf2=b2,
+            )
             torch.cuda.synchronize()
             self.assertTrue(bool(o_csf.isfinite().all()))
+            self.assertTrue(bool(o_gemm.isfinite().all()))
             self.assertTrue(torch.equal(o_raw, o_csf), f"CSF path diverged at T={T}")
+            self.assertTrue(
+                torch.equal(o_raw, o_gemm), f"in-GEMM CSF decode diverged at T={T}"
+            )
 
 
 if __name__ == "__main__":
