@@ -545,10 +545,22 @@ def fused_experts_none_to_sm12x_nvfp4_bf16(
         # the shared swizzled scratch before any arm reads w13_sf / w2_sf.
         # Capture-safe (device-only reads), so decode graphs replay it.
         # The route mask depends only on topk_ids + expert count, identical
-        # for both projections -- build once per launch, not per bundle.
-        from sglang.srt.layers.moe.csf_nvfp4 import build_route_mask, expand_csf_scales
+        # for both projections -- build once per launch, not per bundle, and
+        # only when the masked per-expert grid beats expanding per routed
+        # slot (decode batches take the routed-slot path inside
+        # expand_csf_scales instead; see csf_nvfp4._use_direct_ids).
+        from sglang.srt.layers.moe.csf_nvfp4 import (
+            _use_direct_ids,
+            build_route_mask,
+            expand_csf_scales,
+        )
 
-        mask = build_route_mask(topk_ids, quant_info.w13_sf.shape[0])
+        n_experts = quant_info.w13_sf.shape[0]
+        mask = (
+            None
+            if _use_direct_ids(topk_ids.view(-1), n_experts)
+            else build_route_mask(topk_ids, n_experts)
+        )
         expand_csf_scales(quant_info.csf13, topk_ids, quant_info.w13_sf, mask)
         expand_csf_scales(quant_info.csf2, topk_ids, quant_info.w2_sf, mask)
     e, n13, _ = quant_info.w13.shape

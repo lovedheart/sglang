@@ -1863,8 +1863,9 @@ class Envs:
     # lossless), and each MoE launch expands only the routed experts back to
     # byte-identical swizzled storage in a persistent arena.  Decode and
     # prefill kernels consume the expanded scales unchanged (bit-exact).
-    # Off by default: costs one route-mask build + one expand kernel pair
-    # per projection per MoE layer forward.  Whole-payload scale readers
+    # Off by default: costs one expand kernel pair (scales + exceptions) per
+    # projection per MoE layer forward, plus a route-mask build once the
+    # batch routes more slots than there are experts (prefill).  Whole-payload scale readers
     # are handled, not skipped: the W4A8 FP8 weight cache stands down
     # (pointer-keyed on the shared arena), and the W4A4 arm runs with a
     # load-time activation bound (w4a4_cs, derived from the raw scales

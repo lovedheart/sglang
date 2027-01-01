@@ -165,6 +165,16 @@ def _route_mask_kernel(ids_ptr, mask_ptr, n_ids, e, BLOCK: tl.constexpr):
     tl.store(mask_ptr + tl.where(ok, ids, 0), 1, mask=ok)
 
 
+# Slots beyond the expert count make the per-(expert, slab) masked grid launch
+# more empty CTAs than routed-slot-direct expansion; below it the masked grid
+# wins by de-duplicating repeated experts.  Decode batches (tokens x top-k far
+# below E) sit deep in the direct regime, which is where the masked grid's
+# CTA-dispatch tax (~1us/slab-grid per inactive expert, measured 139us per
+# layer-step at E=512) otherwise dominates the MoE time it feeds (18-57us).
+def _use_direct_ids(topk_ids: torch.Tensor, e: int) -> bool:
+    return topk_ids.numel() <= e
+
+
 @triton.jit
 def _expand_kernel(
     fixed_ptr,
@@ -241,6 +251,87 @@ def _expand_exceptions_kernel(
         idx += 1
 
 
+@triton.jit
+def _expand_by_ids_kernel(
+    fixed_ptr,
+    lut_ptr,
+    ids_ptr,
+    out_ptr,
+    e,
+    rows,
+    cols,
+    stride_fixed_e,
+    stride_fixed_s,
+    BLOCK_C: tl.constexpr,
+):
+    """Decode one (routed slot, 16-row slab) of CSF into the swizzled scratch.
+
+    One program per routed slot x slab instead of expert x slab: at decode
+    sizes (fewer routed slots than experts) this drops the launch from
+    E x rows/16 mostly-early-exit CTAs to ids.numel() x rows/16 working
+    ones.  Out-of-range slot ids (pad/dummy, <0 or >=e) exit like the masked
+    kernel does; slots repeating an expert rewrite byte-identical values,
+    so the concurrent same-value byte stores are benign.  Exception
+    overrides run in a second launch for the same ordering reason as
+    ``_expand_exceptions_kernel``.
+    """
+    pid = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    pid_e = tl.load(ids_ptr + pid)
+    if (pid_e < 0) | (pid_e >= e):
+        return
+
+    slab_base = fixed_ptr + pid_e.to(tl.int64) * stride_fixed_e + pid_s * stride_fixed_s
+    out_e = out_ptr + pid_e.to(tl.int64) * (rows * cols)
+
+    row = tl.arange(0, 16)
+    bases = tl.load(slab_base + row)
+
+    col = tl.arange(0, BLOCK_C)
+    cmask = col < cols
+    code_base = slab_base + 16 + row[:, None] * (cols // 2)
+    code_bytes = tl.load(code_base + col[None, :] // 2, mask=cmask[None, :], other=0)
+    nib = tl.where(col[None, :] % 2 == 0, code_bytes & 0xF, code_bytes >> 4)
+    vals = (bases[:, None] + nib) & 0xFF
+    vals = tl.load(lut_ptr + vals, mask=cmask[None, :], other=0)  # inverse LUT
+    out_rows = pid_s * 16 + row
+    tl.store(out_e + out_rows[:, None] * cols + col[None, :], vals, mask=cmask[None, :])
+
+
+@triton.jit
+def _expand_exceptions_by_ids_kernel(
+    exc_ptr,
+    off_ptr,
+    lut_ptr,
+    ids_ptr,
+    out_ptr,
+    e,
+    rows,
+    cols,
+):
+    """Exception overrides for one routed slot's slab (see the masked variant
+    for why this is a separate launch).  Repeated expert slots re-apply the
+    same bytes; pads exit after one load."""
+    pid = tl.program_id(0)
+    pid_s = tl.program_id(1)
+    pid_e = tl.load(ids_ptr + pid)
+    if (pid_e < 0) | (pid_e >= e):
+        return
+    slab = pid_e.to(tl.int64) * (rows // 16) + pid_s
+    start = tl.load(off_ptr + slab)
+    end = tl.load(off_ptr + slab + 1)
+    if start == end:
+        return
+    out_e = out_ptr + pid_e.to(tl.int64) * (rows * cols)
+    idx = start
+    while idx < end:
+        ex = tl.load(exc_ptr + idx)
+        pos = ex & 0xFFFFFF
+        byte = tl.load(lut_ptr + (ex >> 24))
+        tl.store(out_e + pos, byte)
+        idx += 1
+
+
 def build_route_mask(topk_ids: torch.Tensor, e: int) -> torch.Tensor:
     """Byte mask of which experts appear in ``topk_ids`` (persistent buffer).
 
@@ -273,10 +364,42 @@ def expand_csf_scales(
 
     ``mask`` (see ``build_route_mask``) may be shared across bundles of the
     same expert count routed by the same ids; one is built on demand.
+    When routed slots are no more numerous than experts (decode), the masked
+    per-expert grid is pure launch tax, so the launch is taken directly from
+    ``topk_ids`` instead and no mask is built.
     Capture-safe: no host syncs and no allocation; ``topk_ids`` is read on
     device, so routing may change between CUDA-graph replays.
     """
     e, rows, cols = out.shape
+    ids = topk_ids.view(-1)
+    if mask is None and _use_direct_ids(ids, e):
+        ids_grid = ids.numel()
+        _expand_by_ids_kernel[(ids_grid, rows // _SLAB_ROWS, 1)](
+            bundle.fixed,
+            bundle.lut_inv,
+            ids,
+            out,
+            e,
+            rows,
+            cols,
+            bundle.fixed.stride(0),
+            bundle.fixed.stride(1),
+            BLOCK_C=triton.next_power_of_2(cols),
+            num_warps=4,
+        )
+        if bundle.exceptions.numel():
+            _expand_exceptions_by_ids_kernel[(ids_grid, rows // _SLAB_ROWS, 1)](
+                bundle.exceptions,
+                bundle.exc_offsets,
+                bundle.lut_inv,
+                ids,
+                out,
+                e,
+                rows,
+                cols,
+                num_warps=1,
+            )
+        return
     if mask is None:
         mask = build_route_mask(topk_ids, e)
     elif mask.shape[0] != e:
