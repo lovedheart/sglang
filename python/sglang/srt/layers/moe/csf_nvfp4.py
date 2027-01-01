@@ -42,11 +42,9 @@ Consumers, all bit-exact against the raw payload:
 * ``expand_csf_scales`` decodes routed experts into a persistent swizzled
   arena -- used by the W4A4/W4A8 prefill arms and the persistent-kernel
   escape hatch, which read scales tile-wise from the raw layout.  The
-  encode-time round-trip oracle below verifies THIS decoder before the
-  bundle is ever returned.
-* ``expand_csf_scales`` decodes routed experts into a persistent swizzled
-  arena -- used by the W4A4/W4A8 prefill arms and the persistent-kernel
-  escape hatch, which read scales tile-wise from the raw layout.
+  encode-time round-trip oracle below verifies the masked-grid decoder
+  byte-exactly before the bundle is ever returned; the routed-slot
+  kernels share its logic and are covered by the expand tests.
 
 Encoding syncs to the host and must not run under CUDA-graph capture;
 everything downstream is capture-safe.
@@ -198,8 +196,9 @@ def encode_swizzled_sf(sf: torch.Tensor) -> CsfScaleBundle | None:
     n_exc = nz.shape[0]
     # ``remapped_code << 24 | flat_position`` (code in the top byte, position
     # in the low 24 bits, packed via int64: torch lacks uint32 bitwise ops on
-    # CUDA).  Both fit signed int32 positively (positions < 2**24 < 2**27),
-    # so the kernel-side int32 view extracts cleanly.
+    # CUDA).  The int32 view goes negative once the code hits bit 31, so
+    # extraction masks after shifting ((x >> 24) & 0xFF kills the sign
+    # extension; positions < 2**24 never touch the sign bit).
     exceptions = torch.zeros(n_exc + 1, dtype=torch.uint32, device=device)
     if n_exc:
         packed = torch.bitwise_or(
