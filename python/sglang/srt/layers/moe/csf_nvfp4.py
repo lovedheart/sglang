@@ -165,12 +165,14 @@ def _route_mask_kernel(ids_ptr, mask_ptr, n_ids, e, BLOCK: tl.constexpr):
     tl.store(mask_ptr + tl.where(ok, ids, 0), 1, mask=ok)
 
 
-# Slots beyond the expert count make the per-(expert, slab) masked grid launch
-# more empty CTAs than routed-slot-direct expansion; below it the masked grid
-# wins by de-duplicating repeated experts.  Decode batches (tokens x top-k far
-# below E) sit deep in the direct regime, which is where the masked grid's
-# CTA-dispatch tax (~1us/slab-grid per inactive expert, measured 139us per
-# layer-step at E=512) otherwise dominates the MoE time it feeds (18-57us).
+# Grid-size crossover for the expansion.  The masked per-(expert, slab) grid
+# always launches exactly E x rows/16 CTAs; the routed-slot-direct grid
+# launches ids.numel() x rows/16.  Below ids.numel() == E the direct grid is
+# strictly smaller and every CTA works, which is where the masked grid's
+# CTA-dispatch tax (~1 us per inactive-expert slab CTA, measured 139 us per
+# layer-step at E=512) otherwise dominates the MoE kernel it feeds (16-58 us).
+# Above it the masked grid launches no more CTAs and wins by de-duplicating
+# repeated experts, so it stays.
 def _use_direct_ids(topk_ids: torch.Tensor, e: int) -> bool:
     return topk_ids.numel() <= e
 

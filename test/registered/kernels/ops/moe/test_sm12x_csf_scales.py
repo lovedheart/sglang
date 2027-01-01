@@ -127,13 +127,30 @@ class TestSm12xCsfScales(CustomTestCase):
                 )
                 original = sf.view(torch.uint8)
                 out = sf_scratch(tuple(original.shape), torch.device("cuda"))
-                out.fill_(0)
-                ids = torch.arange(e, dtype=torch.int32, device="cuda").view(2, e // 2)
-                expand_csf_scales(b, ids, out)
-                self.assertTrue(
-                    torch.equal(out, original),
-                    f"exception overrides lost or misplaced bytes ({label})",
-                )
+                # numel == e exercises the routed-slot-direct kernels;
+                # doubled ids exceed the crossover and exercise the masked
+                # _expand_kernel / _expand_exceptions_kernel pair.
+                for ids_label, ids in (
+                    (
+                        "direct",
+                        torch.arange(e, dtype=torch.int32, device="cuda").view(
+                            2, e // 2
+                        ),
+                    ),
+                    (
+                        "masked",
+                        torch.arange(e, dtype=torch.int32, device="cuda")
+                        .repeat(2)
+                        .view(2, e),
+                    ),
+                ):
+                    with self.subTest(grid=ids_label):
+                        out.fill_(0)
+                        expand_csf_scales(b, ids, out)
+                        self.assertTrue(
+                            torch.equal(out, original),
+                            f"exception overrides lost or misplaced bytes ({label}, {ids_label})",
+                        )
 
     def test_shared_route_mask_matches_per_call(self):
         """One mask built for shared ids must expand both projections exactly."""
@@ -182,18 +199,29 @@ class TestSm12xCsfScales(CustomTestCase):
         b13, sf13, _, _ = self._bundles()
         original = sf13.view(torch.uint8)
         out = sf_scratch(tuple(original.shape), torch.device("cuda"))
-        out.fill_(0xAA)
         torch.manual_seed(0)
-        ids = torch.randint(0, self.E, (4, self.TOPK), dtype=torch.int32, device="cuda")
-        ids.view(-1)[0] = -1  # LLaDA pad id must be ignored
-        expand_csf_scales(b13, ids, out)
-        active = ids[ids >= 0].unique()
-        inactive = torch.tensor(
-            [e for e in range(self.E) if e not in active.tolist()], device="cuda"
-        )
-        for e in active.tolist():
-            self.assertTrue(torch.equal(out[e], original[e]), f"expert {e} mismatched")
-        self.assertTrue(bool((out[inactive] == 0xAA).all()))
+        # (2, TOPK) has numel == E -> routed-slot-direct kernels; (4, TOPK)
+        # exceeds E -> the masked kernels.  Both must ignore pad ids (<0 and
+        # >=e) and leave inactive experts' arena slots untouched.
+        for rows, grid in ((2, "direct"), (4, "masked")):
+            with self.subTest(grid=grid):
+                out.fill_(0xAA)
+                ids = torch.randint(
+                    0, self.E, (rows, self.TOPK), dtype=torch.int32, device="cuda"
+                )
+                ids.view(-1)[0] = -1  # LLaDA pad id must be ignored
+                ids.view(-1)[1] = self.E + 5  # out-of-range pad too
+                expand_csf_scales(b13, ids, out)
+                active = ids[(ids >= 0) & (ids < self.E)].unique()
+                inactive = torch.tensor(
+                    [e for e in range(self.E) if e not in active.tolist()],
+                    device="cuda",
+                )
+                for e in active.tolist():
+                    self.assertTrue(
+                        torch.equal(out[e], original[e]), f"expert {e} mismatched"
+                    )
+                self.assertTrue(bool((out[inactive] == 0xAA).all()))
 
     def test_w4a8_pad_rows_stale_arena_safe(self):
         """W4A8 (canonical swizzled scales, bucket-padded ids) must not let
